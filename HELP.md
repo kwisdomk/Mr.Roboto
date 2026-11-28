@@ -1,136 +1,75 @@
-# Mr. Roboto Help Guide
-
-Mr. Roboto is a portable media downloader powered by yt-dlp and FFmpeg.
-
-## Platform status
-
-- Windows: stable
-- Linux: beta
-
-Linux support is new. If you experience an issue, please report the command you ran, the full terminal output, and the latest log file when possible.
-
-## Quick start
-
-### Windows
-
-Run:
-
-```powershell
-.\roboto.bat
-```
-
-Or:
-
-```powershell
-.\roboto.ps1
-```
-
-### Linux beta
-
-Run:
-
-```bash
-chmod +x roboto.sh
-./roboto.sh
-```
-
-Direct mode, if supported by your build:
-
-```bash
-./roboto.sh "https://example.com/video" high
-```
+# Mr. Roboto help
 
 ## Profiles
 
-Available profiles:
+- `ultra` - up to 4K (2160p) video, MKV container
+- `high` - up to 1080p video, MP4 container (default)
+- `mobile` - up to 720p video, MP4 container
+- `audio-flac` - audio extracted and converted to FLAC
+- `audio-opus` - native Opus audio stream (smallest)
+- `audio-mp3` - audio extracted to 320 kbps MP3
 
-- `ultra` — highest video quality profile (4K MKV)
-- `high` — default 1080p-oriented profile (MP4)
-- `mobile` — smaller 720p-oriented profile (MP4)
-- `audio-flac` — audio extraction to FLAC
-- `audio-opus` — audio extraction to Opus
-- `audio-mp3` — audio extraction to MP3
+## Save locations
 
-## Folders
+- Windows: defaults to your `Videos` (or `Music` for audio profiles) folder; falls back to `downloads/`.
+- Linux: defaults to your XDG `VIDEOS` / `MUSIC` directory (`~/Videos` or `~/Music`); falls back to `downloads/`.
 
-Mr. Roboto may create these folders:
+## Linux environment variables
 
-- `bin/` — downloaded yt-dlp and FFmpeg binaries
-- `downloads/` — local fallback output folder
-- `logs/` — session logs
-- `state/` — resume/session state
-- `cache/` — temporary files
-
-On Windows, downloads may default to your Videos or Music folder.
-
-On Linux beta, downloads may default to your Videos or Music directory depending on profile and environment.
+- `MR_ROBOTO_PLAYLIST=yes` - in headless mode, download the full playlist when a video URL also has `list=`. (Pure `/playlist?list=...` URLs always download the playlist.)
+- `MR_ROBOTO_COOKIES=yes` - let headless mode retry with browser cookies on sign-in errors.
+- `MR_ROBOTO_COOKIE_BROWSER=<browser>` - pick a specific browser for `--cookies-from-browser` (e.g. `firefox`, `brave:/path/to/profile`, or `none`).
+- `MR_ROBOTO_BRAVE_PROFILE=<path>` - override the auto-detected Brave profile path (useful for Snap/Flatpak or multiple profiles).
+- `MR_ROBOTO_JS_RUNTIME=<runtime>` - override JS runtime passed to `yt-dlp --js-runtimes` (e.g. `deno:/path/to/deno`, `node:/usr/bin/node`, or `none`).
+- `MR_ROBOTO_HOME=<dir>` - override the directory used for `bin/`, `state/`, `logs/`, and `cache/`.
 
 ## Common issues
 
 ### Windows execution policy warning
 
-Use:
-
-```powershell
-.\roboto.bat
-```
-
-The batch launcher handles the execution policy for the current run.
+Run `.\roboto.bat` instead of `.\roboto.ps1`. The batch file bypasses the execution policy for that run only.
 
 ### Permission denied on Linux
-
-Run:
 
 ```bash
 chmod +x roboto.sh
 ./roboto.sh
 ```
 
-### yt-dlp or FFmpeg failed to download
+### `python3` not found on Linux
 
-Check your internet connection and rerun Mr. Roboto.
+`roboto.sh` uses `python3` for JSON state, history, and parsing `yt-dlp` output. Install it with your package manager (e.g. `sudo pacman -S python` on Arch, `sudo apt install python3` on Debian/Ubuntu).
 
-If the problem continues, report:
-- operating system
-- command used
-- full terminal output
-- latest file from `logs/`
+### Another instance is already running (Linux)
+
+`roboto.sh` keeps a lock at `state/roboto.lock` so two runs cannot overwrite the same files or corrupt `state/session.json`. Wait for the running PID to finish before starting another run.
+
+### `yt-dlp` or FFmpeg failed to download
+
+Check your network connection and run Mr. Roboto again. If it keeps failing, include the latest file from `logs/` when opening an issue.
 
 ### Sign-in or bot-detection errors
 
-Some sites require browser cookies or a logged-in browser session. Mr. Roboto automatically attempts to fall back to browser cookies (Edge on Windows, Chrome/Firefox on Linux). 
-
-Make sure you are logged in to the target site in your browser. Report the full yt-dlp error text when opening an issue.
-
-### Resume did not work
-
-Report:
-- command used
-- whether the download was interrupted with Ctrl+C
-- latest log file
-- contents of `state/session.json` if it exists
+Some sites need a logged-in browser session. Mr. Roboto falls back to browser cookies on sign-in failures (Edge on Windows; on Linux it auto-selects the most recently active profile across Firefox, Brave, Chrome, Chromium, Vivaldi, and Opera, including Snap/Flatpak installs). Make sure you are signed in to the site in that browser.
 
 ### YouTube JavaScript runtime warning
 
-yt-dlp may show a warning that no supported JavaScript runtime was found.
+`yt-dlp` may warn that no supported JavaScript runtime was found. On Linux, `roboto.sh` automatically passes `deno`, `node`, `bun`, or `quickjs` via `--js-runtimes` if installed. Otherwise, downloads still work, though some YouTube formats may be missing. Install Deno if needed:
 
-Mr. Roboto can still work without it, but some YouTube formats may be missing.
+- Arch Linux: `sudo pacman -S deno`
+- Other Linux: `curl -fsSL https://deno.land/install.sh | sh`
+- Windows: `winget install DenoLand.Deno`
 
-On Debian/Kali/Ubuntu-based systems, install Deno if needed:
+Restart your terminal after installing.
 
-```bash
-curl -fsSL https://deno.land/install.sh | sh
-```
+## Reporting issues
 
-After installation, restart the terminal and rerun Mr. Roboto.
+When opening an issue, include:
 
-## Reporting Linux beta issues
-
-When reporting Linux beta issues, include:
-- Linux distribution and version
-- CPU architecture, such as x86_64, arm64, or armv7l
-- shell used
-- command run
-- full terminal output
-- latest log file from `logs/`
-- whether the issue happened in interactive mode or direct mode
+- Operating system (and Linux distro/version if applicable)
+- CPU architecture (`x86_64`, `arm64`, etc.)
+- Shell or PowerShell version
+- Command run (and whether interactive or direct mode)
+- Full terminal output
+- Latest log file from `logs/`
+- Contents of `state/session.json` (for resume issues)
