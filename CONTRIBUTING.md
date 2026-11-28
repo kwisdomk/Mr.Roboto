@@ -1,82 +1,44 @@
 # Contributing
 
-Thanks for helping improve Mr. Roboto.
-
-Mr. Roboto is a portable media downloader powered by yt-dlp and FFmpeg. The project is maintained with a focus on small, reviewable changes and accurate documentation.
+Thanks for helping improve Mr. Roboto. Keep changes small, reviewable, and honest in the docs.
 
 ## Pull request guidelines
 
-Please keep pull requests focused.
-
-Good PRs usually do one thing:
+Keep pull requests focused on one thing:
 
 - Fix one bug
 - Add one small feature
 - Improve one area of documentation
-- Add or update one test checklist
+- Add or update tests
 
 Avoid mixing unrelated changes in the same PR.
 
 ## Documentation rules
 
-Documentation should describe real behavior in the current codebase.
-
-Please avoid:
+Documentation should describe real behavior in the current codebase. Avoid:
 
 - Large generated documentation dumps
-- Roadmaps presented as completed features
+- Unfinished features described as done
 - Unsupported platform claims
-- Marketing-style wording
-- Repeating the same information across multiple files
+- Marketing wording or hype
+- Repeating the same sections across multiple files
 
-The README should remain the main source of truth.
+Keep [README.md](README.md) as the main overview and [HELP.md](HELP.md) for troubleshooting and bug reports.
 
 ## Runtime behavior
 
-Do not change runtime behavior unless the PR clearly says so.
-
-If a PR changes how Mr. Roboto runs, downloads files, handles paths, uses cookies, or resumes downloads, document that clearly in the PR description.
+Do not change runtime behavior unless the PR states so clearly. Note any changes to CLI flags, file paths, cookie handling, locking, or resume behavior in the PR description.
 
 ## Platform support
 
-Current baseline:
+- Windows (`roboto.ps1` / `roboto.bat`): stable
+- Linux (`roboto.sh`): beta
 
-- Windows: stable
-- Linux: planned beta support
+## Testing
 
-Linux documentation should only be added on a branch where `roboto.sh` exists.
+- For Linux changes, run `./tests/test_roboto.sh` and check the relevant items in [TESTING.md](TESTING.md).
+- For Windows or runtime changes, include manual test notes: OS, shell/PowerShell version, command run, expected result, actual result, and any relevant log output.
 
-## Testing notes
+Maintainers may ask for changes if a PR mixes unrelated work, disagrees with actual behavior, changes Windows behavior without explanation, or skips testing.
 
-For code changes, include manual test notes:
-
-- Operating system tested
-- Shell or PowerShell version
-- Command used
-- Expected result
-- Actual result
-- Relevant error output or logs, if any
-
-## Review expectations
-
-Maintainers may request changes if a PR:
-
-- Mixes unrelated changes
-- Updates documentation without matching code behavior
-- Changes Windows behavior without clear explanation
-- Adds large generated documents
-- Does not include enough test notes
-
-## Linux beta reports
-
-Linux support is currently beta.
-
-When opening Linux issues, please include:
-
-- Distribution and version
-- Architecture
-- Shell used
-- Command run
-- Full terminal output
-- Latest log file
-- Whether the issue happened in interactive mode or direct mode
+For bug reports, see [HELP.md](HELP.md#reporting-issues).

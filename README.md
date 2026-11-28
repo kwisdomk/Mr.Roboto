@@ -1,59 +1,62 @@
 # Mr. Roboto
 
-Mr. Roboto is a portable media downloader powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/).
+Mr. Roboto is a portable media downloader built around [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/).
 
 ## Platform status
 
-- Windows: stable
-- Linux: beta
+- Windows: stable (`roboto.bat` / `roboto.ps1`)
+- Linux: beta (`roboto.sh`)
 
-Linux support is new. Please report issues with the command used, full terminal output, and latest log file where possible.
-
-For troubleshooting and platform-specific help, see [HELP.md](HELP.md).
+For troubleshooting, profiles, and bug reports, see [HELP.md](HELP.md).
 
 ## Features
-- Downloads yt-dlp and FFmpeg automatically on the first run if they are missing.
-- Provides an interactive terminal menu for selecting quality profiles.
-- Supports resuming interrupted downloads.
-- Falls back to browser cookies if a download requires authentication (Edge on Windows; Firefox/Chrome on Linux).
-- Uses stream-copy muxing to preserve original codec quality (GPU detection does not perform re-encoding).
 
-## Directory Structure
-- `roboto.bat` - Windows launcher.
-- `roboto.sh` - Linux native bash launcher.
-- `roboto.ps1` - Core PowerShell script (Windows).
-- `bin/` - Auto-downloaded yt-dlp and FFmpeg binaries.
-- `downloads/` - Default save location for downloaded media.
-- `logs/` - Session log files.
-- `state/` - Resume data for interrupted downloads.
-- `cache/` - Temporary files.
+- Downloads `yt-dlp` and FFmpeg automatically on first run if missing.
+- Interactive terminal menu and direct CLI mode.
+- Video (`ultra`, `high`, `mobile`) and audio (`audio-flac`, `audio-opus`, `audio-mp3`) profiles.
+- Resume support for interrupted downloads, plus per-playlist archives on Linux.
+- Browser cookie fallback when a site requires sign-in (Edge on Windows; Firefox/Chrome/Chromium/Brave/Vivaldi/Opera on Linux).
+- Lockfile on Linux so two runs do not write to the same downloads or state at once.
 
-## Quick Start (Windows)
+## Directory structure
 
-The simplest way to use Mr. Roboto on Windows is via the batch launcher:
+- `roboto.bat` - Windows launcher
+- `roboto.ps1` - Windows PowerShell script
+- `roboto.sh` - Linux bash script
+- `tests/test_roboto.sh` - automated mock tests for `roboto.sh`
+- `bin/` - auto-downloaded `yt-dlp` and FFmpeg binaries
+- `downloads/` - fallback save directory
+- `logs/` - session logs (including `yt-dlp` errors)
+- `state/` - resume state, download history, lockfile, and playlist archives
+- `cache/` - temporary download and extraction files
 
-1. Double-click `roboto.bat`.
-2. Follow the interactive menu prompts.
+## Quick start
 
-*(Note: Always use `roboto.bat` for interactive use, as it automatically handles the PowerShell execution policy for the session).*
+### Windows
 
-## Quick Start (Linux)
+Double-click `roboto.bat` (or run `.\roboto.bat` in a terminal) and follow the prompts. Using `roboto.bat` sets the PowerShell execution policy for that run.
 
-Run the native bash script from your terminal:
+Direct mode:
+
+```powershell
+.\roboto.ps1 -Url "https://youtube.com/watch?v=..." -Profile high
+```
+
+*Direct mode on Windows still asks to confirm the save location.*
+
+### Linux (beta)
+
+Requires: `bash`, `python3`, `curl` or `wget`, and `tar`.
 
 ```bash
 chmod +x roboto.sh
 ./roboto.sh
 ```
 
-*Prerequisites: `bash`, `curl` or `wget`, and `tar` (pre-installed on most distributions).*
+Direct (headless) mode:
 
-## PowerShell Usage (Direct Mode - Windows)
-
-You can run Mr. Roboto directly from PowerShell for single-command execution:
-
-```powershell
-.\roboto.ps1 -Url "https://youtube.com/watch?v=..." -Profile high
+```bash
+./roboto.sh "https://youtube.com/watch?v=..." [profile] [output_dir]
 ```
 
-*Note: Direct mode is not fully headless and may still prompt the user to confirm the save location.*
+Headless mode defaults to `high` and your XDG `Videos` (or `Music` for audio profiles) folder if omitted. See [HELP.md](HELP.md#linux-environment-variables) for optional flags (`MR_ROBOTO_PLAYLIST`, `MR_ROBOTO_COOKIES`, `MR_ROBOTO_COOKIE_BROWSER`).
