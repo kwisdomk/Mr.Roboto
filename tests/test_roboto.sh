@@ -165,6 +165,47 @@ case "${MOCK_SCENARIO:-single_ok}" in
         printf '\033[0;31mERROR:\033[0m [youtube] badid: Incomplete YouTube ID badid. URL looks truncated.\n'
         exit 1
         ;;
+    transient_then_auth_on_3)
+        cnt_file="${MOCK_COUNTER_FILE:-}"
+        n=0
+        [[ -f "$cnt_file" ]] && n=$(cat "$cnt_file")
+        n=$((n + 1))
+        [[ -n "$cnt_file" ]] && printf '%s' "$n" > "$cnt_file"
+        if [[ "$*" == *"--cookies-from-browser"* ]]; then
+            echo '[Merger] Merging formats into "/tmp/Recovered Clip.mp4"'
+            exit 0
+        fi
+        if [[ "$n" -le 2 ]]; then
+            echo 'ERROR: [youtube] t1: Read timed out'
+            exit 1
+        fi
+        echo "ERROR: [youtube] t1: Sign in to confirm you're not a bot."
+        exit 1
+        ;;
+    drc_unmerged_fail)
+        echo '[download] Downloading playlist: DRC List'
+        echo '[download] Downloading item 1 of 2'
+        echo '[download] Destination: /tmp/DRC Track.f399.mp4'
+        echo '[download] 100% of 10.00MiB in 00:01 at 10.00MiB/s'
+        echo '[download] Destination: /tmp/DRC Track.f251-drc.webm'
+        echo '[download] 100% of 3.00MiB in 00:01 at 3.00MiB/s'
+        echo 'ERROR: [youtube] d2: Video unavailable.'
+        exit 1
+        ;;
+    title_keyword_transient_then_ok)
+        cnt_file="${MOCK_COUNTER_FILE:-}"
+        n=0
+        [[ -f "$cnt_file" ]] && n=$(cat "$cnt_file")
+        n=$((n + 1))
+        [[ -n "$cnt_file" ]] && printf '%s' "$n" > "$cnt_file"
+        if [[ "$n" -eq 1 ]]; then
+            echo '[download] Destination: /tmp/My Private Video - Video Unavailable.f399.mp4'
+            echo 'ERROR: unable to download video data: HTTP Error 503: Service Unavailable'
+            exit 1
+        fi
+        echo '[Merger] Merging formats into "/tmp/My Private Video - Video Unavailable.mp4"'
+        exit 0
+        ;;
 esac
 EOF
     chmod +x "$dir/bin/$TEST_ARCH/yt-dlp"
@@ -487,16 +528,20 @@ HOME="$fake_home" PATH="$sb/fakebin:$PATH" MR_ROBOTO_HOME="$sb" MR_ROBOTO_COOKIE
 assert_contains "auto-detects active Brave profile over unused Firefox binary" \
     "--cookies-from-browser brave:$fake_home/.config/BraveSoftware/Brave-Browser/Default" "$(tail -n 1 "$args_log")"
 
-# 22. JS runtime auto-detection picks node when deno is absent
+# 22. JS runtime auto-detection picks node when deno is absent (isolated from host /usr/bin/deno)
 sb=$(make_sandbox t_js_runtime)
-mkdir -p "$sb/jsbin" "$sb/emptyhome"
+mkdir -p "$sb/jsbin" "$sb/sysbin" "$sb/emptyhome"
+for cmd in awk bash cat date dirname env find flock mkdir mktemp python3 rm sleep tee uname; do
+    cmd_path=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$cmd_path" ]] && ln -s "$cmd_path" "$sb/sysbin/$cmd"
+done
 cat > "$sb/jsbin/node" <<'EOF'
 #!/usr/bin/env bash
 echo "v22.0.0"
 EOF
 chmod +x "$sb/jsbin/node"
 args_log="$sb/args.log"
-HOME="$sb/emptyhome" PATH="$sb/jsbin:/usr/bin:/bin" MR_ROBOTO_HOME="$sb" \
+HOME="$sb/emptyhome" PATH="$sb/jsbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
     MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
     bash "$ROBOTO" "https://youtube.com/watch?v=js1" high "$sb/out" >/dev/null
 assert_contains "auto-detects node JS runtime and passes --js-runtimes" "--js-runtimes node:$sb/jsbin/node" "$(cat "$args_log")"
@@ -579,6 +624,51 @@ rc=$?
 set -e
 assert_eq "ANSI non-retryable error exits 1" "1" "$rc"
 assert_contains "logs clean ERROR line without ANSI codes" "ERROR: [youtube] badid: Incomplete YouTube ID" "$(cat "$sb"/logs/session_*.log)"
+
+# 26. Auth failure on final attempt (attempt 3) still executes the cookie retry
+sb=$(make_sandbox t_auth_attempt3)
+args_log="$sb/args.log"
+cnt_file="$sb/cnt"
+MR_ROBOTO_HOME="$sb" MR_ROBOTO_RETRY_DELAY=0 MR_ROBOTO_COOKIES="yes" MR_ROBOTO_COOKIE_BROWSER="firefox" \
+    MOCK_COUNTER_FILE="$cnt_file" MOCK_SCENARIO="transient_then_auth_on_3" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=auth3" high "$sb/out" >/dev/null
+rc=$?
+assert_eq "auth failure on attempt 3 recovers on attempt 4 with cookies" "0" "$rc"
+assert_eq "runs 4th attempt after attempt 3 auth escalation" "4" "$(wc -l < "$args_log")"
+assert_contains "4th attempt passes firefox cookies" "--cookies-from-browser firefox" "$(tail -n 1 "$args_log")"
+
+# 27. Non-numeric format IDs (e.g. .f251-drc.webm) are not counted as completed single-stream files
+sb=$(make_sandbox t_drc_fmt)
+set +e
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="drc_unmerged_fail" \
+    bash "$ROBOTO" "https://youtube.com/playlist?list=PLdrc" high "$sb/out" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "unmerged .f251-drc stream is not counted as partial completion" "1" "$rc"
+
+# 28. Video titles containing auth/unavailable phrases do not hijack transient error retries
+sb=$(make_sandbox t_title_keywords)
+cnt_file="$sb/cnt"
+MR_ROBOTO_HOME="$sb" MR_ROBOTO_RETRY_DELAY=0 MOCK_COUNTER_FILE="$cnt_file" \
+    MOCK_SCENARIO="title_keyword_transient_then_ok" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=kw1" high "$sb/out" >/dev/null
+rc=$?
+assert_eq "transient error retries despite auth/unavailable keywords in video title" "0" "$rc"
+assert_eq "title-keyword transient scenario succeeded on attempt 2" "2" "$(cat "$cnt_file")"
+
+# 29. Browser cookie detection ignores stray Cookies files nested past <profile>/Network
+sb=$(make_sandbox t_browser_depth)
+fake_home="$sb/fakehome"
+mkdir -p "$fake_home/.config/BraveSoftware/Brave-Browser/Default/Network" \
+         "$fake_home/.config/BraveSoftware/Brave-Browser/Default/IndexedDB/ext"
+touch -t 202601010000 "$fake_home/.config/BraveSoftware/Brave-Browser/Default/Network/Cookies"
+touch "$fake_home/.config/BraveSoftware/Brave-Browser/Default/IndexedDB/ext/Cookies"
+args_log="$sb/args.log"
+HOME="$fake_home" MR_ROBOTO_HOME="$sb" MR_ROBOTO_COOKIES="yes" \
+    MOCK_SCENARIO="auth_then_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=depth1" high "$sb/out" >/dev/null
+assert_contains "ignores nested non-Network Cookies file and selects profile dir" \
+    "--cookies-from-browser brave:$fake_home/.config/BraveSoftware/Brave-Browser/Default" "$(tail -n 1 "$args_log")"
 
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"

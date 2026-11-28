@@ -8,6 +8,10 @@
 - Added JS runtime detection (`deno`, `node`, `bun`, `quickjs`), `SIGTERM` and EOF handling, and ANSI-stripped `yt-dlp` error logging in `roboto.sh`.
 - Added offline mock test suite in `tests/test_roboto.sh`.
 
+### Changed
+
+- Removed unused GPU detection and `--no-part` in `roboto.sh` so partial `.part` files resume cleanly.
+
 ### Fixed
 
 - Fixed pure `/playlist?list=...` handling, normalized per-playlist `--download-archive` keys, and handled playlists with only unavailable items as partial completion while still retrying transient and bot-check errors.

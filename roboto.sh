@@ -110,7 +110,11 @@ acquire_lock() {
         if ! mkdir "$lock_dir" 2>/dev/null; then
             local other_pid
             other_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
-            if [[ -n "$other_pid" ]] && kill -0 "$other_pid" 2>/dev/null; then
+            if [[ -z "$other_pid" ]]; then
+                sleep 0.1
+                other_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+            fi
+            if [[ "$other_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$other_pid" 2>/dev/null; then
                 printf '%s\n' "${R}[ERROR] Another Mr. Roboto instance is already running (PID $other_pid).${N}" >&2
                 exit 1
             fi
@@ -121,7 +125,8 @@ acquire_lock() {
             fi
         fi
         FALLBACK_LOCK_DIR="$lock_dir"
-        printf '%s\n' "$$" > "$lock_dir/pid"
+        printf '%s\n' "$$" > "$lock_dir/pid.tmp.$$"
+        mv -f "$lock_dir/pid.tmp.$$" "$lock_dir/pid"
     fi
 }
 
@@ -295,7 +300,7 @@ show_banner() {
     ytdlp=$(find_binary yt-dlp || true)
     ffmpeg=$(find_binary ffmpeg || true)
     if [[ -n "$ytdlp" ]]; then ytver=$("$ytdlp" --version 2>/dev/null || printf '?'); else ytver="not installed"; fi
-    if [[ -n "$ffmpeg" ]]; then ffver=$("$ffmpeg" -version 2>/dev/null | awk 'NR==1{print $3}'); else ffver="not installed"; fi
+    if [[ -n "$ffmpeg" ]]; then ffver=$("$ffmpeg" -version 2>/dev/null | awk 'NR==1{print $3}' || true); ffver="${ffver:-?}"; else ffver="not installed"; fi
 
     printf '\n'
     printf '%s\n' "${C}  +=========================================================+${N}"
@@ -412,14 +417,7 @@ check_resume() {
     status=$(_json_field "$STATE_FILE" status)
     [[ "$status" == "in_progress" ]] || { clear_state; return 0; }
 
-    local state_pid
-    state_pid=$(_json_field "$STATE_FILE" pid)
-    if [[ -n "$state_pid" && "$state_pid" != "$$" ]] && kill -0 "$state_pid" 2>/dev/null; then
-        log WARN "State belongs to active PID $state_pid; skipping resume prompt."
-        return 0
-    fi
-
-    # Discard state older than 2 hours.
+    # Discard state older than 2 hours before checking PID (avoids recycled PIDs blocking cleanup).
     local ts stale
     ts=$(_json_field "$STATE_FILE" timestamp)
     stale=$(python3 - "$ts" <<'PYEOF' 2>/dev/null || printf 'no'
@@ -435,6 +433,13 @@ except Exception:
 PYEOF
 )
     [[ "$stale" == "yes" ]] && { clear_state; return 0; }
+
+    local state_pid
+    state_pid=$(_json_field "$STATE_FILE" pid)
+    if [[ "$state_pid" =~ ^[1-9][0-9]*$ && "$state_pid" != "$$" ]] && kill -0 "$state_pid" 2>/dev/null; then
+        log WARN "State belongs to active PID $state_pid; skipping resume prompt."
+        return 0
+    fi
 
     local url profile dir playlist_mode
     url=$(_json_field "$STATE_FILE" url)
@@ -635,8 +640,13 @@ for browser, target_name, roots in browsers:
         base_depth = root.rstrip(os.sep).count(os.sep)
         for cur_dir, dirs, files in os.walk(root):
             depth = cur_dir.rstrip(os.sep).count(os.sep) - base_depth
-            if depth >= 4:
+            if depth >= 2:
                 dirs[:] = []
+            elif depth == 1:
+                if target_name == "cookies":
+                    dirs[:] = [d for d in dirs if d == "Network"]
+                else:
+                    dirs[:] = []
             for fn in files:
                 if fn.lower() != target_name:
                     continue
@@ -686,10 +696,13 @@ raw = ANSI_RE.sub("", raw)
 lines = [ln.strip() for ln in raw.replace("\r", "\n").splitlines() if ln.strip()]
 text = "\n".join(lines)
 
+FMT_ID_RE = re.compile(r"\.f(?:[0-9]+(?:-[0-9A-Za-z_-]+)?|(?:hls|dash)[_-][0-9A-Za-z_-]+)$")
+FMT_DEST_RE = re.compile(r"\.f(?:[0-9]+(?:-[0-9A-Za-z_-]+)?|(?:hls|dash)[_-][0-9A-Za-z_-]+)\.[^.]+$")
+
 def clean_title(path_str):
     base = os.path.basename(path_str.strip().strip('"'))
     stem, _ = os.path.splitext(base)
-    stem = re.sub(r"\.f\d+$", "", stem)
+    stem = FMT_ID_RE.sub("", stem)
     return stem or fallback_url
 
 BOT_CHECK_RE = re.compile(r"sign in to confirm|confirm you.?re not a bot", re.I)
@@ -769,7 +782,7 @@ for ln in lines:
         dest = m.group(1).strip()
         if not single_title:
             single_title = clean_title(dest)
-        if not audio_only and not re.search(r"\.f\d+\.[^.]+$", dest):
+        if not audio_only and not FMT_DEST_RE.search(dest):
             pending_single = dest
         else:
             pending_single = None
@@ -780,17 +793,20 @@ for ln in lines:
         pending_single = None
 
 error_count = len(error_lines)
+error_text = "\n".join(error_lines) if error_lines else text
 zero_items = 1 if "Downloading 0 items" in text else 0
-interrupted = 1 if re.search(r"interrupted by user", text, re.I) else 0
+interrupted = 1 if any(
+    re.search(r"^(?:ERROR:\s*)?interrupted by user\b", ln, re.I) for ln in lines
+) else 0
 non_retryable = 1 if re.search(
     r"unsupported url|incomplete .*id|looks truncated|no video formats found|"
     r"video unavailable|this video has been removed|does not exist",
-    text, re.I
+    error_text, re.I
 ) else 0
 auth_failure = 1 if re.search(
     r"sign in to confirm|confirm you.?re not a bot|requires authentication|private video|age[- ]restricted|"
     r"http error 401|http error 403|login required",
-    text, re.I
+    error_text, re.I
 ) else 0
 
 title = f"Playlist: {playlist_title}" if playlist_title else (single_title or fallback_url)
@@ -977,7 +993,7 @@ start_download() {
     fi
 
     local cookie_browser=""
-    cookie_browser=$(get_cookie_browser) || true
+    local cookie_browser_checked=false
 
     local attempt=1 max=3 success=false use_cookies=false
     local out_file
@@ -1058,6 +1074,10 @@ start_download() {
             log_ytdlp_errors "$out_file"
 
             if [[ "$auth_failure" -eq 1 ]]; then
+                if ! $cookie_browser_checked; then
+                    cookie_browser=$(get_cookie_browser) || true
+                    cookie_browser_checked=true
+                fi
                 if $use_cookies; then
                     printf '\n  %s\n' "${R}Download failed even with browser cookies.${N}"
                     printf '  %s\n'   "${D}Make sure you are signed in to the site in $cookie_browser.${N}"
@@ -1075,6 +1095,7 @@ start_download() {
                 elif $HEADLESS_MODE; then
                     if [[ "${MR_ROBOTO_COOKIES:-}" == "yes" ]]; then
                         use_cookies=true
+                        [[ $attempt -eq $max ]] && max=$((max + 1))
                         log INFO "Headless cookie fallback enabled (MR_ROBOTO_COOKIES=yes): $cookie_browser"
                     else
                         printf '\n  %s\n' "${R}Sign-in required. Headless mode skips cookie retry unless MR_ROBOTO_COOKIES=yes.${N}"
@@ -1089,6 +1110,7 @@ start_download() {
                     read -r -p "  Retry with $cookie_browser cookies? [Y/N]: " try_auth || try_auth="N"
                     if [[ "$try_auth" =~ ^[Yy] ]]; then
                         use_cookies=true
+                        [[ $attempt -eq $max ]] && max=$((max + 1))
                         log INFO "Cookie fallback enabled: $cookie_browser"
                     else
                         printf '  %s\n' "${R}Download failed. Check logs/ for details.${N}"
