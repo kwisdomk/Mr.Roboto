@@ -276,8 +276,12 @@ install_ytdlp() {
         CURRENT_TMP_FILE=""
         return 1
     fi
-    chmod +x "$tmp"
-    mv -f "$tmp" "$BIN_DIR/yt-dlp"
+    if ! chmod +x "$tmp" || ! mv -f "$tmp" "$BIN_DIR/yt-dlp"; then
+        log ERROR "Failed to replace yt-dlp binary at $BIN_DIR/yt-dlp"
+        rm -f "$tmp"
+        CURRENT_TMP_FILE=""
+        return 1
+    fi
     CURRENT_TMP_FILE=""
     log INFO "yt-dlp installed: $BIN_DIR/yt-dlp"
     printf '  %s\n' "${G}[OK] yt-dlp installed${N}"
@@ -326,9 +330,15 @@ install_ffmpeg() {
     for b in ffmpeg ffprobe; do
         if [[ -f "$bin_dir/$b" ]]; then
             CURRENT_BIN_TMP="$BIN_DIR/$b.tmp.$$"
-            cp "$bin_dir/$b" "$CURRENT_BIN_TMP"
-            chmod +x "$CURRENT_BIN_TMP"
-            mv -f "$CURRENT_BIN_TMP" "$BIN_DIR/$b"
+            if ! cp "$bin_dir/$b" "$CURRENT_BIN_TMP" || ! chmod +x "$CURRENT_BIN_TMP" || ! mv -f "$CURRENT_BIN_TMP" "$BIN_DIR/$b"; then
+                log ERROR "Failed to replace $b binary at $BIN_DIR/$b"
+                rm -f "$CURRENT_BIN_TMP" "$archive"
+                rm -rf "$extract"
+                CURRENT_BIN_TMP=""
+                CURRENT_TMP_FILE=""
+                CURRENT_TMP_DIR=""
+                return 1
+            fi
             CURRENT_BIN_TMP=""
             log INFO "$b installed: $BIN_DIR/$b"
         fi
@@ -373,8 +383,13 @@ PYEOF
         return 1
     fi
 
-    chmod +x "$tmp_bin"
-    mv -f "$tmp_bin" "$BIN_DIR/deno"
+    if ! chmod +x "$tmp_bin" || ! mv -f "$tmp_bin" "$BIN_DIR/deno"; then
+        log WARN "Failed to replace Deno binary at $BIN_DIR/deno"
+        rm -f "$archive" "$tmp_bin"
+        CURRENT_TMP_FILE=""
+        CURRENT_BIN_TMP=""
+        return 1
+    fi
     rm -f "$archive"
     CURRENT_TMP_FILE=""
     CURRENT_BIN_TMP=""
@@ -525,7 +540,8 @@ update_tools() {
                 dver=$("$BIN_DIR/deno" --version 2>/dev/null | awk 'NR==1{print $2}' || printf '?')
                 log INFO "Deno version: ${cur_dver:-?} -> ${dver}"
             else
-                log WARN "Deno update/install failed."
+                log WARN "Deno update/install failed; keeping ${cur_dver:-?}"
+                printf '  %s\n' "${Y}[WARN] Deno update failed (keeping ${cur_dver:-?})${N}"
                 rc=1
             fi
         elif ! detect_js_runtime >/dev/null; then
@@ -535,6 +551,7 @@ update_tools() {
                 log INFO "Deno version: ${dver}"
             else
                 log WARN "Deno update/install failed."
+                printf '  %s\n' "${R}[ERROR] Deno installation failed${N}" >&2
                 rc=1
             fi
         fi
@@ -787,9 +804,9 @@ PYEOF
         ans=$(_trim "$ans")
         case "${ans^^}" in
             Y|YES)
-                if [[ -n "$dir" ]]; then
+                if [[ -n "$dir" && "$dir" == /* ]]; then
                     if mkdir -p "$dir" 2>/dev/null; then
-                        DOWNLOAD_DIR="$dir"
+                        DOWNLOAD_DIR=$(cd "$dir" && pwd)
                         log INFO "Restored download dir from state: $DOWNLOAD_DIR"
                     else
                         log WARN "Saved download dir '$dir' unavailable; falling back to $SCRIPT_DIR/downloads"
@@ -962,6 +979,11 @@ select_download_location() {
         log WARN "Could not create '$default_dir'; falling back to $SCRIPT_DIR/downloads"
         default_dir="$SCRIPT_DIR/downloads"
         mkdir -p "$default_dir"
+    fi
+
+    local abs_dir=""
+    if abs_dir=$(cd "$default_dir" 2>/dev/null && pwd); then
+        default_dir="$abs_dir"
     fi
 
     DOWNLOAD_DIR="$default_dir"
@@ -1174,7 +1196,7 @@ open_location_menu() {
     else
         local hist_dir
         hist_dir=$(_last_history_dir)
-        if [[ -n "$hist_dir" && -d "$hist_dir" ]]; then
+        if [[ -n "$hist_dir" && "$hist_dir" == /* && -d "$hist_dir" ]]; then
             _add_loc "Last download" "$hist_dir" ""
         fi
     fi
@@ -1770,8 +1792,13 @@ start_download() {
     local cookie_browser_checked=false
 
     local attempt=1 max=3 success=false use_cookies=false
-    local out_file
-    out_file=$(mktemp "${CACHE_DIR}/ytdlp_out.XXXXXX")
+    local out_file=""
+    if ! out_file=$(mktemp "${CACHE_DIR}/ytdlp_out.XXXXXX"); then
+        log ERROR "Failed to create temporary output file in $CACHE_DIR."
+        printf '%s\n' "${R}[ERROR] Failed to create temporary output file.${N}" >&2
+        IN_DOWNLOAD=false
+        return 1
+    fi
     CURRENT_OUT_FILE="$out_file"
 
     while [[ $attempt -le $max ]] && ! $success; do
@@ -1788,15 +1815,33 @@ start_download() {
         fi
         run_args+=(-- "$url")
 
-        local pipe_dir pipe_file
-        pipe_dir=$(mktemp -d "${CACHE_DIR}/ytdlp_pipe.XXXXXX")
-        pipe_file="$pipe_dir/fifo"
-        if command -v mkfifo &>/dev/null; then
-            mkfifo -m 600 "$pipe_file"
-        else
-            python3 -c 'import os,sys; os.mkfifo(sys.argv[1], 0o600)' "$pipe_file"
+        local pipe_dir="" pipe_file="" fifo_created=false
+        if ! pipe_dir=$(mktemp -d "${CACHE_DIR}/ytdlp_pipe.XXXXXX"); then
+            log ERROR "Failed to create temporary pipe directory in $CACHE_DIR."
+            printf '%s\n' "${R}[ERROR] Failed to create temporary pipe directory.${N}" >&2
+            IN_DOWNLOAD=false
+            rm -f "$out_file"; CURRENT_OUT_FILE=""
+            return 1
         fi
         CURRENT_PIPE_DIR="$pipe_dir"
+        pipe_file="$pipe_dir/fifo"
+        if command -v mkfifo &>/dev/null; then
+            if mkfifo -m 600 "$pipe_file"; then
+                fifo_created=true
+            fi
+        else
+            if python3 -c 'import os,sys; os.mkfifo(sys.argv[1], 0o600)' "$pipe_file"; then
+                fifo_created=true
+            fi
+        fi
+        if ! $fifo_created || [[ ! -p "$pipe_file" ]]; then
+            log ERROR "Failed to create FIFO for yt-dlp output capture: $pipe_file"
+            printf '%s\n' "${R}[ERROR] Failed to create output capture pipe (FIFO).${N}" >&2
+            rm -rf "$pipe_dir"; CURRENT_PIPE_DIR=""
+            IN_DOWNLOAD=false
+            rm -f "$out_file"; CURRENT_OUT_FILE=""
+            return 1
+        fi
 
         : > "$out_file"
         tee "$out_file" < "$pipe_file" 9>&- &
@@ -1814,13 +1859,17 @@ start_download() {
         set +e
         wait "$YTDLP_PID"
         local exit_code=$?
-        wait "$TEE_PID" 2>/dev/null || true
+        wait "$TEE_PID" 2>/dev/null
+        local tee_rc=$?
         set -e
         YTDLP_PID=""
         TEE_PID=""
         YTDLP_IN_OWN_PGID=false
         rm -rf "$pipe_dir"
         CURRENT_PIPE_DIR=""
+        if [[ $tee_rc -ne 0 ]]; then
+            log WARN "Output capture tee exited with code $tee_rc."
+        fi
 
         local newly_completed archive_skips unavailable_errors other_errors
         local zero_items interrupted non_retryable auth_failure bot_check title last_file

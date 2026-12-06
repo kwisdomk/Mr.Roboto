@@ -1073,6 +1073,154 @@ assert_eq "typing Q at cookie prompt during resume exits 0" "0" "$?"
 assert_contains "typing Q at cookie prompt during resume prints Goodbye" "Goodbye." "$out"
 assert_eq "typing Q at cookie prompt during resume does not show main menu" "0" "$(grep -c '\[1\] ultra' <<< "$out" || true)"
 
+# 39. Failed binary replacement (mv error) fails --update cleanly without false [OK] or temp leftovers (ISS-011)
+sb=$(make_sandbox t_replace_fail)
+mkdir -p "$sb/failbin" "$sb/sysbin" "$sb/emptyhome"
+for cmd in awk bash cat chmod cp date dirname env find flock mkdir mkfifo mktemp mv python3 rm setsid sleep tee uname; do
+    cmd_path=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$cmd_path" ]] && ln -s "$cmd_path" "$sb/sysbin/$cmd"
+done
+
+deno_zip="$sb/mock_deno.zip"
+python3 - "$deno_zip" <<'PYEOF'
+import zipfile, sys
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    zf.writestr("deno", "#!/usr/bin/env bash\necho 'deno 2.9.9-new'\n")
+PYEOF
+
+cat > "$sb/failbin/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-fsSLI"* ]]; then
+    printf 'https://github.com/denoland/deno/releases/tag/v2.9.9'
+    exit 0
+fi
+dest=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-o" ]]; then dest="$2"; shift 2; else shift; fi
+done
+if [[ "$*" == *"deno"* ]]; then
+    cat "$MOCK_DENO_ZIP" > "$dest"
+else
+    printf '#!/usr/bin/env bash\necho "2026.12.99-new"\n' > "$dest"
+fi
+EOF
+chmod +x "$sb/failbin/curl"
+
+cat > "$sb/failbin/mv" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    if [[ -n "${MOCK_FAIL_MV_TARGET:-}" && "$arg" == *"$MOCK_FAIL_MV_TARGET" ]]; then
+        exit 1
+    fi
+done
+exec "$MOCK_REAL_MV" "$@"
+EOF
+chmod +x "$sb/failbin/mv"
+
+# Force yt-dlp -U to fail so update_tools falls back to install_ytdlp
+cat > "$sb/bin/$TEST_ARCH/yt-dlp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    echo "2026.12.01-old"
+    exit 0
+fi
+if [[ "${1:-}" == "-U" || "${1:-}" == "--update" ]]; then
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$sb/bin/$TEST_ARCH/yt-dlp"
+
+real_mv=$(command -v mv)
+set +e
+yt_mv_out=$(HOME="$sb/emptyhome" PATH="$sb/failbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MR_ROBOTO_JS_RUNTIME="none" MOCK_REAL_MV="$real_mv" MOCK_FAIL_MV_TARGET="/yt-dlp" \
+    bash "$ROBOTO" --update 2>&1)
+yt_mv_rc=$?
+set -e
+assert_eq "yt-dlp mv failure causes --update to exit 1" "1" "$yt_mv_rc"
+assert_eq "yt-dlp mv failure does not print [OK] yt-dlp installed" "0" "$(grep -c '\[OK\] yt-dlp installed' <<< "$yt_mv_out" || true)"
+assert_eq "yt-dlp mv failure does not print [OK] yt-dlp version" "0" "$(grep -c '\[OK\] yt-dlp:' <<< "$yt_mv_out" || true)"
+assert_eq "yt-dlp mv failure keeps old binary intact" "2026.12.01-old" "$("$sb/bin/$TEST_ARCH/yt-dlp" --version)"
+assert_eq "yt-dlp mv failure cleans up cache/yt-dlp.tmp.*" "0" "$(find "$sb/cache" -name 'yt-dlp.tmp.*' | wc -l)"
+
+# Now let yt-dlp -U succeed and force Deno mv to fail
+cat > "$sb/bin/$TEST_ARCH/yt-dlp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    echo "2026.12.01-old"
+    exit 0
+fi
+if [[ "${1:-}" == "-U" || "${1:-}" == "--update" ]]; then
+    echo "yt-dlp is up to date"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$sb/bin/$TEST_ARCH/yt-dlp"
+
+set +e
+deno_mv_out=$(HOME="$sb/emptyhome" PATH="$sb/failbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_DENO_ZIP="$deno_zip" MOCK_REAL_MV="$real_mv" MOCK_FAIL_MV_TARGET="/deno" \
+    bash "$ROBOTO" --update 2>&1)
+deno_mv_rc=$?
+set -e
+assert_eq "Deno mv failure causes --update to exit 1" "1" "$deno_mv_rc"
+assert_eq "Deno mv failure does not print [OK] Deno installed" "0" "$(grep -c '\[OK\] Deno installed' <<< "$deno_mv_out" || true)"
+assert_contains "Deno mv failure keeps old binary intact" "2.1.0" "$("$sb/bin/$TEST_ARCH/deno" --version)"
+assert_eq "Deno mv failure cleans up bin/<arch>/deno.tmp.*" "0" "$(find "$sb/bin/$TEST_ARCH" -name 'deno.tmp.*' | wc -l)"
+assert_eq "Deno mv failure cleans up cache/deno.zip.*" "0" "$(find "$sb/cache" -name 'deno.zip.*' | wc -l)"
+
+# 40. Relative output directory is canonicalized so menu [8] opens the original folder from another CWD (ISS-012)
+sb=$(make_sandbox t_rel_history)
+mkdir -p "$sb/dir_a" "$sb/dir_b/output"
+shell_log="$sb/shell.log"
+cat > "$sb/mock_shell" <<'EOF'
+#!/usr/bin/env bash
+printf 'SHELL_PWD:%s\n' "$PWD" >> "$MOCK_SHELL_LOG"
+EOF
+chmod +x "$sb/mock_shell"
+
+(cd "$sb/dir_a" && MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=rel1" high output >/dev/null)
+saved_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[-1]["path"])' "$sb/state/download_history.json")
+assert_eq "relative output dir is saved as absolute path in history" "$sb/dir_a/output" "$saved_path"
+
+: > "$shell_log"
+(cd "$sb/dir_b" && printf '8\n1\n2\nQ\n' | MR_ROBOTO_HOME="$sb" \
+    SHELL="$sb/mock_shell" MOCK_SHELL_LOG="$shell_log" bash "$ROBOTO" >/dev/null)
+assert_contains "menu [8] opens original dir_a/output from dir_b" "SHELL_PWD:$sb/dir_a/output" "$(cat "$shell_log")"
+
+# Legacy relative path already in download_history.json is ignored by menu [8]
+python3 - "$sb/state/download_history.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump([{"title": "Legacy", "url": "https://youtube.com/watch?v=old", "profile": "high", "path": "output", "time": "2026-01-01 00:00:00", "status": "completed"}], f)
+PYEOF
+legacy_out=$(cd "$sb/dir_b" && printf '8\nB\nQ\n' | MR_ROBOTO_HOME="$sb" bash "$ROBOTO" 2>&1)
+assert_eq "menu [8] ignores legacy relative history path" "0" "$(grep -c 'Last download' <<< "$legacy_out" || true)"
+
+# 41. FIFO creation failure aborts start_download instead of reporting false success (ISS-013)
+sb=$(make_sandbox t_fifo_fail)
+mkdir -p "$sb/badfifo"
+cat > "$sb/badfifo/mkfifo" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$sb/badfifo/mkfifo"
+args_log="$sb/args.log"
+set +e
+fifo_out=$(PATH="$sb/badfifo:$PATH" MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=fifo1" high "$sb/out" 2>&1)
+fifo_rc=$?
+set -e
+assert_eq "FIFO creation failure exits 1" "1" "$fifo_rc"
+assert_eq "FIFO failure does not claim Download complete" "0" "$(grep -c 'Download complete!' <<< "$fifo_out" || true)"
+assert_eq "FIFO failure does not invoke yt-dlp" "0" "$([[ -f "$args_log" ]] && echo 1 || echo 0)"
+assert_eq "FIFO failure does not write download_history.json" "0" "$([[ -f "$sb/state/download_history.json" ]] && echo 1 || echo 0)"
+assert_eq "FIFO failure cleans up cache/ytdlp_pipe.*" "0" "$(find "$sb/cache" -name 'ytdlp_pipe.*' | wc -l)"
+assert_eq "FIFO failure cleans up cache/ytdlp_out.*" "0" "$(find "$sb/cache" -name 'ytdlp_out.*' | wc -l)"
+
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
