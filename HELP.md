@@ -20,7 +20,8 @@
 - `MR_ROBOTO_COOKIES=yes` - let headless mode retry with browser cookies on sign-in errors.
 - `MR_ROBOTO_COOKIE_BROWSER=<browser>` - pick a specific browser for `--cookies-from-browser` (e.g. `firefox`, `brave:/path/to/profile`, or `none`).
 - `MR_ROBOTO_BRAVE_PROFILE=<path>` - override the auto-detected Brave profile path (useful for Snap/Flatpak or multiple profiles).
-- `MR_ROBOTO_JS_RUNTIME=<runtime>` - override JS runtime passed to `yt-dlp --js-runtimes` (e.g. `deno:/path/to/deno`, `node:/usr/bin/node`, or `none`).
+- `MR_ROBOTO_JS_RUNTIME=<runtime>` - override JS runtime passed to `yt-dlp --js-runtimes` (e.g. `deno:/path/to/deno`, `node:/usr/bin/node`, or `none` to disable JS runtime detection and auto-download).
+- `MR_ROBOTO_FILE_MANAGER=<cmd>` - override the file manager used by `[O]`, `[8]`, and `--open` (e.g. `dolphin`, `yazi`, `ranger`).
 - `MR_ROBOTO_HOME=<dir>` - override the directory used for `bin/`, `state/`, `logs/`, and `cache/`.
 
 ## Common issues
@@ -42,7 +43,7 @@ chmod +x roboto.sh
 
 ### Another instance is already running (Linux)
 
-`roboto.sh` keeps a lock at `state/roboto.lock` so two runs cannot overwrite the same files or corrupt `state/session.json`. Wait for the running PID to finish before starting another run.
+`roboto.sh` keeps a `flock` lock at `state/roboto.lock` so two runs cannot overwrite the same files or corrupt `state/session.json`. Wait for the running PID to finish before starting another run. Note that `state/roboto.lock` remains on disk after exit (the kernel releases the lock automatically when the process closes). `./roboto.sh --help` and `--version` run without acquiring the lock.
 
 ### `yt-dlp` or FFmpeg failed to download
 
@@ -54,13 +55,10 @@ Some sites need a logged-in browser session. Mr. Roboto falls back to browser co
 
 ### YouTube JavaScript runtime warning
 
-`yt-dlp` may warn that no supported JavaScript runtime was found. On Linux, `roboto.sh` automatically passes `deno`, `node`, `bun`, or `quickjs` via `--js-runtimes` if installed. Otherwise, downloads still work, though some YouTube formats may be missing. Install Deno if needed:
+`yt-dlp` uses a JavaScript runtime to solve YouTube stream challenges (avoiding missing formats and bandwidth throttling).
 
-- Arch Linux: `sudo pacman -S deno`
-- Other Linux: `curl -fsSL https://deno.land/install.sh | sh`
-- Windows: `winget install DenoLand.Deno`
-
-Restart your terminal after installing.
+- **Linux:** `roboto.sh` uses `bin/<arch>/deno` or an installed `deno`, `node`, `bun`, or `quickjs` runtime automatically, and downloads portable `Deno` into `bin/<arch>/deno` on first run if none is found (unless `MR_ROBOTO_JS_RUNTIME=none`). Run `./roboto.sh --update` (or menu `[9]`) to update bundled `yt-dlp` and `Deno`.
+- **Windows:** Install Deno manually (`winget install DenoLand.Deno`) and restart your terminal.
 
 ## Reporting issues
 

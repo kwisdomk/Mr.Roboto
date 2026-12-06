@@ -7,8 +7,8 @@ VERSION="2.1.0-beta.1"
 SCRIPT_DIR="${MR_ROBOTO_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
 case "$(uname -m)" in
-    x86_64)        ARCH="x64";   YTDLP_SUFFIX="linux";         FFMPEG_SUFFIX="linux64"    ;;
-    aarch64|arm64) ARCH="arm64"; YTDLP_SUFFIX="linux_aarch64"; FFMPEG_SUFFIX="linuxarm64" ;;
+    x86_64)        ARCH="x64";   YTDLP_SUFFIX="linux";         FFMPEG_SUFFIX="linux64";   DENO_SUFFIX="x86_64-unknown-linux-gnu"  ;;
+    aarch64|arm64) ARCH="arm64"; YTDLP_SUFFIX="linux_aarch64"; FFMPEG_SUFFIX="linuxarm64"; DENO_SUFFIX="aarch64-unknown-linux-gnu" ;;
     *)
         printf '%s\n' "[ERROR] Unsupported CPU architecture: $(uname -m) (supported: x86_64, aarch64)." >&2
         exit 1
@@ -26,29 +26,98 @@ LOCK_FILE="$STATE_DIR/roboto.lock"
 
 YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_${YTDLP_SUFFIX}"
 FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-${FFMPEG_SUFFIX}-gpl.tar.xz"
+DENO_URL="https://github.com/denoland/deno/releases/latest/download/deno-${DENO_SUFFIX}.zip"
 
 if [[ -t 1 ]]; then
     R=$'\033[0;31m' G=$'\033[0;32m' Y=$'\033[1;33m'
-    C=$'\033[0;36m' W=$'\033[1;37m' D=$'\033[2;37m' N=$'\033[0m'
+    C=$'\033[0;36m' D=$'\033[2;37m' N=$'\033[0m'
 else
-    R='' G='' Y='' C='' W='' D='' N=''
+    R='' G='' Y='' C='' D='' N=''
 fi
 
 LOG_FILE=""
 DOWNLOAD_DIR=""
+LAST_DOWNLOADED_FILE=""
 HEADLESS_MODE=false
+OPEN_AFTER_DOWNLOAD=false
+UPDATE_TOOLS=false
+IN_DOWNLOAD=false
 CURRENT_OUT_FILE=""
+CURRENT_PIPE_DIR=""
 CURRENT_TMP_FILE=""
+CURRENT_BIN_TMP=""
 CURRENT_TMP_DIR=""
 FALLBACK_LOCK_DIR=""
 JS_RUNTIME_SPEC=""
+YTDLP_PID=""
+TEE_PID=""
+YTDLP_IN_OWN_PGID=false
+
+_child_alive() {
+    local ypid="$1" pgid_mode="$2"
+    if $pgid_mode; then
+        kill -0 -- "-$ypid" 2>/dev/null || kill -0 "$ypid" 2>/dev/null
+    else
+        kill -0 "$ypid" 2>/dev/null
+    fi
+}
+
+terminate_active_children() {
+    local ypid="$YTDLP_PID" tpid="$TEE_PID" pgid_mode="$YTDLP_IN_OWN_PGID"
+    YTDLP_PID=""
+    TEE_PID=""
+    YTDLP_IN_OWN_PGID=false
+
+    if [[ -n "$ypid" ]]; then
+        if $pgid_mode; then
+            kill -TERM -- "-$ypid" 2>/dev/null || true
+        fi
+        kill -TERM "$ypid" 2>/dev/null || true
+
+        local i=0
+        while (( i < 10 )); do
+            if ! _child_alive "$ypid" "$pgid_mode"; then
+                break
+            fi
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+
+        if _child_alive "$ypid" "$pgid_mode"; then
+            if $pgid_mode; then
+                kill -KILL -- "-$ypid" 2>/dev/null || true
+            fi
+            kill -KILL "$ypid" 2>/dev/null || true
+        fi
+        wait "$ypid" 2>/dev/null || true
+    fi
+
+    if [[ -n "$tpid" ]]; then
+        local j=0
+        while (( j < 6 )) && kill -0 "$tpid" 2>/dev/null; do
+            sleep 0.05 2>/dev/null || break
+            j=$((j + 1))
+        done
+        if kill -0 "$tpid" 2>/dev/null; then
+            kill -TERM "$tpid" 2>/dev/null || true
+        fi
+        wait "$tpid" 2>/dev/null || true
+    fi
+}
 
 cleanup() {
+    terminate_active_children
     if [[ -n "$CURRENT_OUT_FILE" && -f "$CURRENT_OUT_FILE" ]]; then
         rm -f "$CURRENT_OUT_FILE"
     fi
+    if [[ -n "$CURRENT_PIPE_DIR" && -d "$CURRENT_PIPE_DIR" ]]; then
+        rm -rf "$CURRENT_PIPE_DIR"
+    fi
     if [[ -n "$CURRENT_TMP_FILE" && -f "$CURRENT_TMP_FILE" ]]; then
         rm -f "$CURRENT_TMP_FILE"
+    fi
+    if [[ -n "$CURRENT_BIN_TMP" && -f "$CURRENT_BIN_TMP" ]]; then
+        rm -f "$CURRENT_BIN_TMP"
     fi
     if [[ -n "$CURRENT_TMP_DIR" && -d "$CURRENT_TMP_DIR" ]]; then
         rm -rf "$CURRENT_TMP_DIR"
@@ -59,20 +128,48 @@ cleanup() {
 }
 
 on_sigint() {
+    trap '' INT
+    terminate_active_children
     printf '\n\n  %s\n' "${Y}[!] Interrupted (Ctrl+C).${N}"
-    printf '  %s\n\n' "${D}In-progress download state preserved. Run again to resume.${N}"
-    log WARN "Interrupted via SIGINT; state preserved."
+    if $IN_DOWNLOAD; then
+        log_ytdlp_errors "$CURRENT_OUT_FILE" WARN
+        printf '  %s\n\n' "${D}In-progress download state preserved. Run again to resume.${N}"
+        log WARN "Interrupted via SIGINT; state preserved."
+    else
+        printf '\n'
+        log INFO "Interrupted via SIGINT."
+    fi
     exit 130
 }
 
 on_sigterm() {
-    log WARN "Interrupted via SIGTERM; state preserved."
+    trap '' TERM
+    terminate_active_children
+    if $IN_DOWNLOAD; then
+        log_ytdlp_errors "$CURRENT_OUT_FILE" WARN
+        log WARN "Interrupted via SIGTERM; state preserved."
+    else
+        log INFO "Interrupted via SIGTERM."
+    fi
     exit 143
+}
+
+on_sighup() {
+    trap '' HUP
+    terminate_active_children
+    if $IN_DOWNLOAD; then
+        log_ytdlp_errors "$CURRENT_OUT_FILE" WARN
+        log WARN "Interrupted via SIGHUP; state preserved."
+    else
+        log INFO "Interrupted via SIGHUP."
+    fi
+    exit 129
 }
 
 trap cleanup EXIT
 trap on_sigint INT
 trap on_sigterm TERM
+trap on_sighup HUP
 
 # =============================================================================
 # Logging and locking
@@ -136,7 +233,8 @@ init_env() {
         mkdir -p "$d"
     done
     acquire_lock
-    find "$CACHE_DIR" -maxdepth 1 -name 'ytdlp_out.*' -mmin +60 -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_out.*' -o -name 'yt-dlp.tmp.*' -o -name 'deno.zip.*' -o -name 'ffmpeg.tar.xz.*' \) -mmin +60 -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_pipe.*' -o -name 'ffmpeg_extract.*' \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
     init_logging
     log INFO "Environment ready. Arch: $ARCH"
 }
@@ -158,9 +256,9 @@ find_binary() {
 _download_file() {
     local url="$1" dest="$2"
     if command -v curl &>/dev/null; then
-        curl -fsSL --progress-bar "$url" -o "$dest"
+        curl -fsSL --progress-bar "$url" -o "$dest" 9>&-
     elif command -v wget &>/dev/null; then
-        wget -q --show-progress "$url" -O "$dest"
+        wget -q --show-progress "$url" -O "$dest" 9>&-
     else
         printf '%s\n' "${R}[ERROR] Neither curl nor wget found.${N}" >&2
         return 1
@@ -172,12 +270,18 @@ install_ytdlp() {
     log INFO "Downloading yt-dlp: $YTDLP_URL"
     local tmp="$CACHE_DIR/yt-dlp.tmp.$$"
     CURRENT_TMP_FILE="$tmp"
-    _download_file "$YTDLP_URL" "$tmp"
+    if ! _download_file "$YTDLP_URL" "$tmp"; then
+        log ERROR "Failed to download yt-dlp from $YTDLP_URL"
+        rm -f "$tmp"
+        CURRENT_TMP_FILE=""
+        return 1
+    fi
     chmod +x "$tmp"
     mv -f "$tmp" "$BIN_DIR/yt-dlp"
     CURRENT_TMP_FILE=""
     log INFO "yt-dlp installed: $BIN_DIR/yt-dlp"
     printf '  %s\n' "${G}[OK] yt-dlp installed${N}"
+    return 0
 }
 
 install_ffmpeg() {
@@ -188,12 +292,22 @@ install_ffmpeg() {
     CURRENT_TMP_FILE="$archive"
     CURRENT_TMP_DIR="$extract"
 
-    _download_file "$FFMPEG_URL" "$archive"
+    if ! _download_file "$FFMPEG_URL" "$archive"; then
+        log ERROR "Failed to download FFmpeg from $FFMPEG_URL"
+        rm -f "$archive"; CURRENT_TMP_FILE=""
+        rm -rf "$extract"; CURRENT_TMP_DIR=""
+        return 1
+    fi
 
     printf '  %s\n' "${Y}Extracting FFmpeg...${N}"
     rm -rf "$extract"
     mkdir -p "$extract"
-    tar -xJf "$archive" -C "$extract"
+    if ! tar -xJf "$archive" -C "$extract"; then
+        log ERROR "Failed to extract FFmpeg archive."
+        rm -f "$archive"; CURRENT_TMP_FILE=""
+        rm -rf "$extract"; CURRENT_TMP_DIR=""
+        return 1
+    fi
 
     local ffmpeg_path bin_dir=""
     ffmpeg_path=$(find "$extract" -name 'ffmpeg' -type f | head -1)
@@ -211,9 +325,11 @@ install_ffmpeg() {
     local b
     for b in ffmpeg ffprobe; do
         if [[ -f "$bin_dir/$b" ]]; then
-            cp "$bin_dir/$b" "$BIN_DIR/$b.tmp.$$"
-            chmod +x "$BIN_DIR/$b.tmp.$$"
-            mv -f "$BIN_DIR/$b.tmp.$$" "$BIN_DIR/$b"
+            CURRENT_BIN_TMP="$BIN_DIR/$b.tmp.$$"
+            cp "$bin_dir/$b" "$CURRENT_BIN_TMP"
+            chmod +x "$CURRENT_BIN_TMP"
+            mv -f "$CURRENT_BIN_TMP" "$BIN_DIR/$b"
+            CURRENT_BIN_TMP=""
             log INFO "$b installed: $BIN_DIR/$b"
         fi
     done
@@ -221,6 +337,65 @@ install_ffmpeg() {
     rm -f "$archive"; CURRENT_TMP_FILE=""
     rm -rf "$extract"; CURRENT_TMP_DIR=""
     printf '  %s\n' "${G}[OK] FFmpeg installed${N}"
+}
+
+install_deno() {
+    printf '  %s\n' "${Y}Downloading Deno JS runtime...${N}"
+    log INFO "Downloading Deno: $DENO_URL"
+    local archive="$CACHE_DIR/deno.zip.$$"
+    local tmp_bin="$BIN_DIR/deno.tmp.$$"
+    CURRENT_TMP_FILE="$archive"
+    CURRENT_BIN_TMP="$tmp_bin"
+
+    if ! _download_file "$DENO_URL" "$archive"; then
+        log WARN "Failed to download Deno archive from $DENO_URL"
+        rm -f "$archive" "$tmp_bin"
+        CURRENT_TMP_FILE=""
+        CURRENT_BIN_TMP=""
+        return 1
+    fi
+
+    if ! python3 - "$archive" "$tmp_bin" <<'PYEOF' 2>/dev/null; then
+import shutil, sys, zipfile
+
+archive, out_path = sys.argv[1:3]
+with zipfile.ZipFile(archive, "r") as zf:
+    member = next((n for n in zf.namelist() if n == "deno" or n.endswith("/deno")), None)
+    if not member:
+        raise RuntimeError("deno binary not found in archive")
+    with zf.open(member) as src, open(out_path, "wb") as dst:
+        shutil.copyfileobj(src, dst, length=1024 * 1024)
+PYEOF
+        log WARN "Failed to extract Deno binary from downloaded archive."
+        rm -f "$archive" "$tmp_bin"
+        CURRENT_TMP_FILE=""
+        CURRENT_BIN_TMP=""
+        return 1
+    fi
+
+    chmod +x "$tmp_bin"
+    mv -f "$tmp_bin" "$BIN_DIR/deno"
+    rm -f "$archive"
+    CURRENT_TMP_FILE=""
+    CURRENT_BIN_TMP=""
+    log INFO "Deno installed: $BIN_DIR/deno"
+    printf '  %s\n' "${G}[OK] Deno installed${N}"
+    return 0
+}
+
+_latest_deno_version() {
+    local eff=""
+    if command -v curl &>/dev/null; then
+        eff=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/denoland/deno/releases/latest" 9>&- 2>/dev/null || true)
+    elif command -v wget &>/dev/null; then
+        eff=$(wget --spider -S --max-redirect=5 "https://github.com/denoland/deno/releases/latest" 9>&- 2>&1 \
+            | awk '/^[[:space:]]*[Ll]ocation:/{loc=$2} END{gsub(/\r/,"",loc); print loc}' || true)
+    fi
+    if [[ "$eff" =~ /releases/tag/v?([0-9]+\.[0-9]+\.[0-9]+[^/[:space:]]*) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
 }
 
 detect_js_runtime() {
@@ -231,7 +406,9 @@ detect_js_runtime() {
     fi
 
     local bin=""
-    if bin=$(command -v deno 2>/dev/null); then
+    if [[ -x "$BIN_DIR/deno" ]]; then
+        printf 'deno:%s' "$BIN_DIR/deno"; return 0
+    elif bin=$(command -v deno 2>/dev/null); then
         printf 'deno:%s' "$bin"; return 0
     elif [[ -x "$HOME/.deno/bin/deno" ]]; then
         printf 'deno:%s' "$HOME/.deno/bin/deno"; return 0
@@ -258,11 +435,13 @@ check_deps() {
     fi
 
     local ytdlp_bin ffmpeg_bin
-    ytdlp_bin=$(find_binary yt-dlp || true)
-    if [[ -z "$ytdlp_bin" ]]; then
-        install_ytdlp
-    else
-        log INFO "yt-dlp: $ytdlp_bin"
+    if ! $UPDATE_TOOLS; then
+        ytdlp_bin=$(find_binary yt-dlp || true)
+        if [[ -z "$ytdlp_bin" ]]; then
+            install_ytdlp
+        else
+            log INFO "yt-dlp: $ytdlp_bin"
+        fi
     fi
 
     ffmpeg_bin=$(find_binary ffmpeg || true)
@@ -272,23 +451,153 @@ check_deps() {
         log INFO "ffmpeg: $ffmpeg_bin"
     fi
 
-    JS_RUNTIME_SPEC=$(detect_js_runtime || true)
-    if [[ -n "$JS_RUNTIME_SPEC" ]]; then
-        log INFO "JS runtime: $JS_RUNTIME_SPEC"
+    if $UPDATE_TOOLS; then
+        printf '  %s\n' "${G}[OK] Dependencies ready${N}"
+        log INFO "Core dependencies ready; deferring yt-dlp/JS runtime to update_tools."
+        return 0
+    fi
+
+    if [[ "${MR_ROBOTO_JS_RUNTIME:-}" == "none" ]]; then
+        JS_RUNTIME_SPEC=""
+        log INFO "JS runtime disabled via MR_ROBOTO_JS_RUNTIME=none."
     else
-        log WARN "No JS runtime (deno/node/bun/qjs) found. Some YouTube formats may be missing."
-        printf '\n  %s\n' "${Y}[WARN] No JS runtime (deno/node/bun) detected.${N}"
-        printf '  %s\n'   "${D}Some YouTube formats may be missing without it.${N}"
-        printf '  %s\n\n' "${C}Install: sudo pacman -S deno  (or: curl -fsSL https://deno.land/install.sh | sh)${N}"
+        JS_RUNTIME_SPEC=$(detect_js_runtime || true)
+        if [[ -z "$JS_RUNTIME_SPEC" ]]; then
+            if install_deno; then
+                JS_RUNTIME_SPEC=$(detect_js_runtime || true)
+            fi
+        fi
+        if [[ -n "$JS_RUNTIME_SPEC" ]]; then
+            log INFO "JS runtime: $JS_RUNTIME_SPEC"
+        else
+            log WARN "No JS runtime (deno/node/bun/qjs) found. Some YouTube formats may be missing."
+            printf '\n  %s\n' "${Y}[WARN] No JS runtime (deno/node/bun) detected.${N}"
+            printf '  %s\n'   "${D}Some YouTube formats may be missing without it.${N}"
+            printf '  %s\n\n' "${C}Install: sudo pacman -S deno  (or: curl -fsSL https://deno.land/install.sh | sh)${N}"
+        fi
     fi
 
     printf '  %s\n' "${G}[OK] Dependencies ready${N}"
     log INFO "All dependencies ready."
 }
 
+update_tools() {
+    printf '\n  %s\n' "${C}Updating bundled tools...${N}"
+    log INFO "Updating bundled tools..."
+    local rc=0 yt_rc=0 old_ver="none" new_ver="?"
+
+    if [[ -x "$BIN_DIR/yt-dlp" ]]; then
+        old_ver=$("$BIN_DIR/yt-dlp" --version 2>/dev/null || printf '?')
+        printf '  %s\n' "${Y}Checking yt-dlp (current: ${old_ver})...${N}"
+        if ! "$BIN_DIR/yt-dlp" -U 9>&-; then
+            log WARN "yt-dlp -U returned non-zero; falling back to direct release download."
+            install_ytdlp || yt_rc=1
+        fi
+    else
+        install_ytdlp || yt_rc=1
+    fi
+
+    if (( yt_rc != 0 )); then
+        rc=1
+        if [[ -x "$BIN_DIR/yt-dlp" ]]; then
+            new_ver=$("$BIN_DIR/yt-dlp" --version 2>/dev/null || printf '?')
+            log WARN "yt-dlp update failed; keeping ${new_ver}"
+            printf '  %s\n' "${Y}[WARN] yt-dlp update failed (keeping ${new_ver})${N}"
+        else
+            printf '  %s\n' "${R}[ERROR] yt-dlp installation failed${N}" >&2
+        fi
+    elif [[ -x "$BIN_DIR/yt-dlp" ]]; then
+        new_ver=$("$BIN_DIR/yt-dlp" --version 2>/dev/null || printf '?')
+        log INFO "yt-dlp version: ${old_ver} -> ${new_ver}"
+        printf '  %s\n' "${G}[OK] yt-dlp: ${new_ver}${N}"
+    fi
+
+    if [[ "${MR_ROBOTO_JS_RUNTIME:-}" != "none" ]]; then
+        if [[ -x "$BIN_DIR/deno" ]]; then
+            local cur_dver latest_dver
+            cur_dver=$("$BIN_DIR/deno" --version 2>/dev/null | awk 'NR==1{print $2}' || true)
+            latest_dver=$(_latest_deno_version || true)
+            if [[ -n "$cur_dver" && -n "$latest_dver" && "$cur_dver" == "$latest_dver" ]]; then
+                log INFO "Deno is already up to date (${cur_dver})."
+                printf '  %s\n' "${G}[OK] Deno: ${cur_dver} (up to date)${N}"
+            elif install_deno; then
+                local dver
+                dver=$("$BIN_DIR/deno" --version 2>/dev/null | awk 'NR==1{print $2}' || printf '?')
+                log INFO "Deno version: ${cur_dver:-?} -> ${dver}"
+            else
+                log WARN "Deno update/install failed."
+                rc=1
+            fi
+        elif ! detect_js_runtime >/dev/null; then
+            if install_deno; then
+                local dver
+                dver=$("$BIN_DIR/deno" --version 2>/dev/null | awk 'NR==1{print $2}' || printf '?')
+                log INFO "Deno version: ${dver}"
+            else
+                log WARN "Deno update/install failed."
+                rc=1
+            fi
+        fi
+        JS_RUNTIME_SPEC=$(detect_js_runtime || true)
+    fi
+
+    return "$rc"
+}
+
 # =============================================================================
 # Banner and menu
 # =============================================================================
+
+_trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+show_help() {
+    cat <<EOF
+Mr. Roboto v${VERSION} - Portable Linux media downloader (yt-dlp + FFmpeg)
+
+Usage:
+  ./roboto.sh                                 Interactive mode
+  ./roboto.sh [OPTIONS] <url> [profile] [dir] Direct (headless) mode
+
+Options:
+  -h, --help      Show this help message and exit
+  -V, --version   Show version and exit
+  -u, --update    Update bundled yt-dlp and Deno binaries
+  -o, --open      Open download location in file manager after download
+  --              End option parsing (treat remaining args as positional)
+
+Profiles:
+  ultra           Up to 4K (2160p) video, MKV container
+  high            Up to 1080p video, MP4 container (default)
+  mobile          Up to 720p video, MP4 container
+  audio-flac      Audio extracted and converted to FLAC
+  audio-opus      Native Opus audio stream (smallest)
+  audio-mp3       Audio extracted to 320 kbps MP3
+
+Interactive controls:
+  [1]-[6]         Select video or audio profile
+  [7]             Show download history (with saved paths)
+  [8]             Open download location in file manager or terminal shell
+  [9]             Update bundled yt-dlp and Deno binaries
+  q / quit / exit Exit Mr. Roboto from menu or prompts (Ctrl+C to interrupt)
+  b / back        Return to the main menu from a sub-prompt
+
+Environment variables:
+  MR_ROBOTO_PLAYLIST=yes         Download full playlist on watch?v=&list= in direct mode
+  MR_ROBOTO_COOKIES=yes          Allow browser cookie retry on auth failure in direct mode
+  MR_ROBOTO_COOKIE_BROWSER=SPEC  Override cookie browser (e.g. firefox, brave:/path, none)
+  MR_ROBOTO_BRAVE_PROFILE=PATH   Override auto-detected Brave profile path
+  MR_ROBOTO_JS_RUNTIME=SPEC      Override yt-dlp JS runtime (e.g. deno:/path, node:/path, none)
+  MR_ROBOTO_FILE_MANAGER=CMD     Override file manager command (e.g. dolphin, yazi, ranger)
+  MR_ROBOTO_HOME=DIR             Override directory for bin/, state/, logs/, and cache/
+
+See HELP.md for troubleshooting and issue reporting.
+EOF
+}
 
 _box_line() {
     local color="$1" text="$2"
@@ -296,11 +605,18 @@ _box_line() {
 }
 
 show_banner() {
-    local ytdlp ffmpeg ytver ffver
+    local ytdlp ffmpeg ytver ffver js_label
     ytdlp=$(find_binary yt-dlp || true)
     ffmpeg=$(find_binary ffmpeg || true)
     if [[ -n "$ytdlp" ]]; then ytver=$("$ytdlp" --version 2>/dev/null || printf '?'); else ytver="not installed"; fi
     if [[ -n "$ffmpeg" ]]; then ffver=$("$ffmpeg" -version 2>/dev/null | awk 'NR==1{print $3}' || true); ffver="${ffver:-?}"; else ffver="not installed"; fi
+    if [[ -n "$JS_RUNTIME_SPEC" ]]; then
+        js_label="${JS_RUNTIME_SPEC%%:*}"
+    elif [[ "${MR_ROBOTO_JS_RUNTIME:-}" == "none" ]]; then
+        js_label="disabled"
+    else
+        js_label="none"
+    fi
 
     printf '\n'
     printf '%s\n' "${C}  +=========================================================+${N}"
@@ -310,9 +626,10 @@ show_banner() {
     printf '\n'
     printf '%s\n' "${Y}  System info${N}"
     printf '%s\n' "${D}  ---------------------------------------------------------${N}"
-    printf '  %-10s: %s\n' "Arch"   "$ARCH"
-    printf '  %-10s: %s\n' "yt-dlp" "$ytver"
-    printf '  %-10s: %s\n' "FFmpeg" "$ffver"
+    printf '  %-10s: %s\n' "Arch"       "$ARCH"
+    printf '  %-10s: %s\n' "yt-dlp"     "$ytver"
+    printf '  %-10s: %s\n' "FFmpeg"     "$ffver"
+    printf '  %-10s: %s\n' "JS runtime" "$js_label"
     printf '%s\n' "${D}  ---------------------------------------------------------${N}"
     printf '  %s\n\n' "${G}Ready to download.${N}"
 }
@@ -333,6 +650,8 @@ show_menu() {
     _box_line ""   "[6] mp3     MP3 320k    (broad compatibility)"
     printf '%s\n' "${D}  +---------------------------------------------------------+${N}"
     _box_line "$C" "[7] Download history"
+    _box_line "$C" "[8] Open file manager / location"
+    _box_line "$C" "[9] Update tools (yt-dlp / Deno)"
     _box_line "$R" "[Q] Quit"
     printf '%s\n' "${D}  +---------------------------------------------------------+${N}"
     printf '\n'
@@ -455,19 +774,64 @@ PYEOF
     printf '\n  %s\n' "${Y}Interrupted download detected:${N}"
     printf '    %-12s: %s\n' "URL"     "$url"
     printf '    %-12s: %s\n' "Profile" "$profile"
-    local ans
-    read -r -p "  Resume this download? [Y/N]: " ans || { printf '\n'; return 0; }
-    if [[ "$ans" =~ ^[Yy] ]]; then
-        if [[ -n "$dir" ]]; then
-            DOWNLOAD_DIR="$dir"
-            log INFO "Restored download dir from state: $DOWNLOAD_DIR"
-        else
-            select_download_location "$profile"
-        fi
-        start_download "$url" "$profile" "$DOWNLOAD_DIR" "$playlist_mode" || true
-    else
-        clear_state
+    if [[ -n "$dir" ]]; then
+        printf '    %-12s: %s\n' "Location" "$dir"
     fi
+
+    local ans
+    while true; do
+        if ! read -r -p "  Resume this download? [Y/N/Q]: " ans; then
+            printf '\n'
+            return 3
+        fi
+        ans=$(_trim "$ans")
+        case "${ans^^}" in
+            Y|YES)
+                if [[ -n "$dir" ]]; then
+                    if mkdir -p "$dir" 2>/dev/null; then
+                        DOWNLOAD_DIR="$dir"
+                        log INFO "Restored download dir from state: $DOWNLOAD_DIR"
+                    else
+                        log WARN "Saved download dir '$dir' unavailable; falling back to $SCRIPT_DIR/downloads"
+                        DOWNLOAD_DIR="$SCRIPT_DIR/downloads"
+                        mkdir -p "$DOWNLOAD_DIR"
+                    fi
+                else
+                    local loc_rc=0
+                    select_download_location "$profile" || loc_rc=$?
+                    if [[ $loc_rc -eq 3 ]]; then
+                        return 3
+                    elif [[ $loc_rc -ne 0 ]]; then
+                        return 0
+                    fi
+                fi
+                local dl_rc=0
+                start_download "$url" "$profile" "$DOWNLOAD_DIR" "$playlist_mode" || dl_rc=$?
+                if [[ $dl_rc -eq 130 ]]; then
+                    return 130
+                elif [[ $dl_rc -eq 3 ]]; then
+                    return 3
+                elif [[ $dl_rc -eq 0 ]]; then
+                    if $OPEN_AFTER_DOWNLOAD; then
+                        open_in_file_manager "$DOWNLOAD_DIR" "$LAST_DOWNLOADED_FILE" || true
+                    fi
+                    post_download_actions || return $?
+                fi
+                return 0
+                ;;
+            N|NO)
+                clear_state
+                return 0
+                ;;
+            Q|QUIT|EXIT)
+                log INFO "User exited at resume prompt; state preserved."
+                return 3
+                ;;
+            *)
+                printf '  %s\n' "${R}Enter Y to resume, N to discard, or Q to quit (keeps state).${N}"
+                ;;
+        esac
+    done
 }
 
 # =============================================================================
@@ -515,6 +879,10 @@ show_history() {
     printf '\n%s\n\n' "${C}=== Previous downloads ===${N}"
     python3 - "$HISTORY_FILE" <<'PYEOF'
 import json, sys
+tty = sys.stdout.isatty()
+c_cyan = "\033[36m" if tty else ""
+c_dim  = "\033[2;37m" if tty else ""
+c_rst  = "\033[0m" if tty else ""
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         h = json.load(f)
@@ -525,29 +893,42 @@ try:
         meta = f"{item.get('time', '')} | {item.get('profile', '')}"
         if status and status != "completed":
             meta += f" | {status}"
-        print(f"  \033[36m• {item.get('title', 'Unknown')}\033[0m")
+        print(f"  {c_cyan}• {item.get('title', 'Unknown')}{c_rst}")
         print(f"    {meta}")
-        print(f"    \033[2;37m{item.get('url', '')}\033[0m\n")
+        if item.get("path"):
+            print(f"    Location: {item.get('path')}")
+        print(f"    {c_dim}{item.get('url', '')}{c_rst}\n")
 except Exception as e:
     print(f"  Error reading history: {e}")
 PYEOF
 }
 
 # =============================================================================
-# Download location
+# Download location and file manager / shell navigation
 # =============================================================================
 
+_xdg_media_dir() {
+    local key="$1" fallback_name="$2" xdg_result=""
+    if command -v xdg-user-dir &>/dev/null; then
+        xdg_result=$(xdg-user-dir "$key" 2>/dev/null || true)
+    fi
+    xdg_result="${xdg_result%/}"
+    if [[ -z "$xdg_result" || "$xdg_result" == "${HOME%/}" ]]; then
+        printf '%s' "$HOME/$fallback_name"
+    else
+        printf '%s' "$xdg_result"
+    fi
+}
+
 select_download_location() {
-    local profile="$1" custom_dir="${2:-}" label default_dir xdg_result
+    local profile="$1" custom_dir="${2:-}" label default_dir
 
     if [[ "$profile" == audio-* ]]; then
         label="Music"
-        xdg_result=$(command -v xdg-user-dir &>/dev/null && xdg-user-dir MUSIC 2>/dev/null || true)
-        default_dir="${xdg_result:-$HOME/Music}"
+        default_dir=$(_xdg_media_dir MUSIC Music)
     else
         label="Videos"
-        xdg_result=$(command -v xdg-user-dir &>/dev/null && xdg-user-dir VIDEOS 2>/dev/null || true)
-        default_dir="${xdg_result:-$HOME/Videos}"
+        default_dir=$(_xdg_media_dir VIDEOS Videos)
     fi
 
     if $HEADLESS_MODE; then
@@ -556,9 +937,17 @@ select_download_location() {
     else
         printf '\n'
         printf '  %s\n' "${D}Default save location (${label}): ${default_dir}${N}"
-        printf '  %s\n' "${D}Press Enter to accept, or type a custom path:${N}"
+        printf '  %s\n' "${D}Press Enter to accept, type a custom path, 'b' for menu, or 'q' to quit:${N}"
         local custom
-        read -r -p "  Path: " custom || custom=""
+        if ! read -r -p "  Path: " custom; then
+            printf '\n'
+            return 3
+        fi
+        custom=$(_trim "$custom")
+        case "${custom^^}" in
+            B|BACK)       return 2 ;;
+            Q|QUIT|EXIT)  return 3 ;;
+        esac
         if [[ -n "$custom" ]]; then
             custom="${custom#\"}" ; custom="${custom%\"}"
             custom="${custom#\'}" ; custom="${custom%\'}"
@@ -577,6 +966,346 @@ select_download_location() {
 
     DOWNLOAD_DIR="$default_dir"
     log INFO "Download location set: $DOWNLOAD_DIR"
+}
+
+_is_tui_file_manager() {
+    local base
+    base=$(basename "$1")
+    case "$base" in
+        yazi|ranger|lf|mc|nnn|vifm) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_run_foreground_tool() {
+    # Temporarily ignore SIGINT in parent while an interactive child (TUI FM or shell) runs.
+    trap '' INT
+    local rc=0
+    set +e
+    "$@" 9>&-
+    rc=$?
+    set -e
+    trap on_sigint INT
+    return "$rc"
+}
+
+_open_with_dbus_select() {
+    local abs_file="$1"
+    [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || return 1
+    command -v dbus-send &>/dev/null || return 1
+
+    local file_uri
+    file_uri=$(python3 - "$abs_file" <<'PYEOF' 2>/dev/null || true
+from pathlib import Path
+import sys
+# Escape commas so dbus-send array:string does not split filenames containing commas.
+print(Path(sys.argv[1]).resolve().as_uri().replace(",", "%2C"))
+PYEOF
+)
+    [[ -n "$file_uri" ]] || return 1
+
+    dbus-send --session --print-reply=literal --reply-timeout=1500 \
+        --dest=org.freedesktop.FileManager1 \
+        /org/freedesktop/FileManager1 \
+        org.freedesktop.FileManager1.ShowItems \
+        "array:string:${file_uri}" "string:" \
+        9>&- </dev/null >/dev/null 2>&1
+}
+
+_launch_detached() {
+    # Spawn GUI file manager completely detached with lock FD 9 closed.
+    if command -v setsid &>/dev/null; then
+        setsid "$@" 9>&- </dev/null >/dev/null 2>&1 &
+    else
+        "$@" 9>&- </dev/null >/dev/null 2>&1 &
+    fi
+    disown 2>/dev/null || true
+}
+
+open_in_file_manager() {
+    local target_dir="$1" target_file="${2:-}"
+    if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
+        printf '  %s\n' "${R}Location does not exist: ${target_dir:-<none>}${N}" >&2
+        return 1
+    fi
+
+    local abs_dir abs_file=""
+    abs_dir=$(cd "$target_dir" && pwd)
+    if [[ -n "$target_file" && -f "$target_file" ]]; then
+        abs_file="$(cd "$(dirname "$target_file")" && pwd)/$(basename "$target_file")"
+    fi
+
+    # 1. Explicit override via MR_ROBOTO_FILE_MANAGER
+    if [[ -n "${MR_ROBOTO_FILE_MANAGER:-}" ]]; then
+        local fm_cmd="$MR_ROBOTO_FILE_MANAGER"
+        if ! command -v "$fm_cmd" &>/dev/null && [[ ! -x "$fm_cmd" ]]; then
+            printf '  %s\n' "${R}Configured file manager not found: $fm_cmd${N}" >&2
+            return 1
+        fi
+        log INFO "Opening location with MR_ROBOTO_FILE_MANAGER ($fm_cmd): $abs_dir"
+        if _is_tui_file_manager "$fm_cmd"; then
+            printf '  %s\n' "${C}Opening $abs_dir in $(basename "$fm_cmd")...${N}"
+            _run_foreground_tool "$fm_cmd" "$abs_dir" || true
+        else
+            _launch_detached "$fm_cmd" "$abs_dir"
+            printf '  %s\n' "${G}[OK] Opened in $(basename "$fm_cmd"): ${abs_dir}${N}"
+        fi
+        return 0
+    fi
+
+    # 2. GUI desktop session (Wayland / X11)
+    if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+        if [[ -n "$abs_file" ]] && _open_with_dbus_select "$abs_file"; then
+            log INFO "Selected file in file manager via D-Bus: $abs_file"
+            printf '  %s\n' "${G}[OK] Revealed in file manager: ${abs_file}${N}"
+            return 0
+        fi
+        if command -v xdg-open &>/dev/null; then
+            _launch_detached xdg-open "$abs_dir"
+            log INFO "Opened directory via xdg-open: $abs_dir"
+            printf '  %s\n' "${G}[OK] Opened in file manager: ${abs_dir}${N}"
+            return 0
+        fi
+        if command -v gio &>/dev/null; then
+            _launch_detached gio open "$abs_dir"
+            log INFO "Opened directory via gio open: $abs_dir"
+            printf '  %s\n' "${G}[OK] Opened in file manager: ${abs_dir}${N}"
+            return 0
+        fi
+        local gui_fm
+        for gui_fm in dolphin nautilus thunar nemo pcmanfm pcmanfm-qt caja; do
+            if command -v "$gui_fm" &>/dev/null; then
+                if [[ "$gui_fm" == "dolphin" && -n "$abs_file" ]]; then
+                    _launch_detached dolphin --select "$abs_file"
+                    log INFO "Revealed file in dolphin: $abs_file"
+                    printf '  %s\n' "${G}[OK] Revealed in dolphin: ${abs_file}${N}"
+                else
+                    _launch_detached "$gui_fm" "$abs_dir"
+                    log INFO "Opened directory in $gui_fm: $abs_dir"
+                    printf '  %s\n' "${G}[OK] Opened in ${gui_fm}: ${abs_dir}${N}"
+                fi
+                return 0
+            fi
+        done
+    fi
+
+    # 3. Terminal file manager fallback (SSH / TTY / headless desktop)
+    local tui_fm
+    for tui_fm in yazi ranger lf mc nnn vifm; do
+        if command -v "$tui_fm" &>/dev/null; then
+            log INFO "Opening directory in terminal file manager ($tui_fm): $abs_dir"
+            printf '  %s\n' "${C}Opening ${abs_dir} in ${tui_fm}...${N}"
+            _run_foreground_tool "$tui_fm" "$abs_dir" || true
+            return 0
+        fi
+    done
+
+    # 4. Fallback when no file manager is available
+    log WARN "No GUI or terminal file manager found for: $abs_dir"
+    printf '  %s\n' "${Y}No file manager detected.${N}"
+    printf '  %s\n' "${D}Location: ${abs_dir}${N}"
+    printf '  %s\n' "${D}Run: cd $(printf '%q' "$abs_dir")${N}"
+    return 1
+}
+
+switch_to_location() {
+    local target_dir="$1"
+    if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
+        printf '  %s\n' "${R}Location does not exist: ${target_dir:-<none>}${N}" >&2
+        return 1
+    fi
+
+    local abs_dir user_shell
+    abs_dir=$(cd "$target_dir" && pwd)
+    user_shell="${SHELL:-/bin/bash}"
+    if [[ ! -x "$user_shell" ]]; then
+        user_shell=$(command -v bash 2>/dev/null || printf '/bin/sh')
+    fi
+
+    printf '\n  %s\n' "${C}Switching to: ${abs_dir}${N}"
+    printf '  %s\n\n' "${D}Type 'exit' (or press Ctrl+D) to return to Mr. Roboto.${N}"
+    log INFO "Opening subshell ($user_shell) at: $abs_dir"
+
+    trap '' INT
+    set +e
+    (cd "$abs_dir" && "$user_shell" 9>&-)
+    set -e
+    trap on_sigint INT
+
+    printf '\n  %s\n' "${D}Returned to Mr. Roboto.${N}"
+    return 0
+}
+
+_last_history_dir() {
+    [[ -f "$HISTORY_FILE" ]] || return 0
+    python3 - "$HISTORY_FILE" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        h = json.load(f)
+    if isinstance(h, list) and h:
+        p = h[-1].get("path", "")
+        if p:
+            print(p)
+except Exception:
+    pass
+PYEOF
+}
+
+open_location_menu() {
+    local -a labels=() dirs=() files=()
+    local seen="|"
+    _add_loc() {
+        local lbl="$1" d="$2" f="${3:-}"
+        [[ -n "$d" ]] || return 0
+        local norm="${d%/}"
+        [[ -n "$norm" ]] || norm="/"
+        if [[ "$seen" == *"|${norm}|"* ]]; then
+            return 0
+        fi
+        seen+="${norm}|"
+        labels+=("$lbl")
+        dirs+=("$norm")
+        files+=("$f")
+    }
+
+    if [[ -n "$DOWNLOAD_DIR" && -d "$DOWNLOAD_DIR" ]]; then
+        _add_loc "Last download" "$DOWNLOAD_DIR" "$LAST_DOWNLOADED_FILE"
+    else
+        local hist_dir
+        hist_dir=$(_last_history_dir)
+        if [[ -n "$hist_dir" && -d "$hist_dir" ]]; then
+            _add_loc "Last download" "$hist_dir" ""
+        fi
+    fi
+
+    local vdir mdir
+    vdir=$(_xdg_media_dir VIDEOS Videos)
+    mdir=$(_xdg_media_dir MUSIC Music)
+    [[ -d "$vdir" ]] && _add_loc "Videos" "$vdir"
+    [[ -d "$mdir" ]] && _add_loc "Music" "$mdir"
+    [[ -d "$SCRIPT_DIR/downloads" ]] && _add_loc "Local downloads" "$SCRIPT_DIR/downloads"
+
+    printf '\n%s\n\n' "${C}=== Open download location ===${N}"
+    local i
+    for (( i = 0; i < ${#dirs[@]}; i++ )); do
+        printf '  [%d] %-16s %s\n' "$((i + 1))" "${labels[$i]}" "${D}${dirs[$i]}${N}"
+    done
+    printf '  [C] %-16s %s\n' "Custom path" "${D}Enter any folder path${N}"
+    printf '  [B] %-16s\n' "Back to menu"
+    printf '  [Q] %-16s\n\n' "Quit"
+
+    local pick target_dir="" target_file=""
+    local default_hint=""
+    if (( ${#dirs[@]} > 0 )); then
+        default_hint=" [1]"
+    fi
+
+    if ! read -r -p "  Location${default_hint}: " pick; then
+        printf '\n'
+        return 3
+    fi
+    pick=$(_trim "$pick")
+    if [[ -z "$pick" && ${#dirs[@]} -gt 0 ]]; then
+        pick="1"
+    fi
+
+    case "${pick^^}" in
+        B|BACK)      return 0 ;;
+        Q|QUIT|EXIT) return 3 ;;
+        C|CUSTOM)
+            local custom_path
+            if ! read -r -p "  Folder path: " custom_path; then
+                printf '\n'
+                return 3
+            fi
+            custom_path=$(_trim "$custom_path")
+            case "${custom_path^^}" in
+                ""|B|BACK)   return 0 ;;
+                Q|QUIT|EXIT) return 3 ;;
+            esac
+            custom_path="${custom_path#\"}" ; custom_path="${custom_path%\"}"
+            custom_path="${custom_path#\'}" ; custom_path="${custom_path%\'}"
+            [[ "$custom_path" == "~" ]] && custom_path="$HOME"
+            # shellcheck disable=SC2088
+            [[ "$custom_path" == "~/"* ]] && custom_path="$HOME/${custom_path:2}"
+            target_dir="$custom_path"
+            ;;
+        *)
+            if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#dirs[@]} )); then
+                target_dir="${dirs[$((pick - 1))]}"
+                target_file="${files[$((pick - 1))]}"
+            else
+                printf '  %s\n' "${R}Invalid choice.${N}"
+                return 0
+            fi
+            ;;
+    esac
+
+    if [[ ! -d "$target_dir" ]]; then
+        printf '  %s\n' "${R}Folder not found: $target_dir${N}"
+        return 0
+    fi
+
+    printf '\n  %s\n' "${D}Selected: ${target_dir}${N}"
+    printf '  [1] Open in file manager (default)\n'
+    printf '  [2] Switch to location in terminal shell\n'
+    printf '  [B] Back to menu\n\n'
+
+    local mode
+    if ! read -r -p "  Action [1]: " mode; then
+        printf '\n'
+        return 3
+    fi
+    mode=$(_trim "$mode")
+    case "${mode^^}" in
+        ""|1|O|OPEN|F|FM) open_in_file_manager "$target_dir" "$target_file" || true ;;
+        2|L|LOC|S|SHELL|CD) switch_to_location "$target_dir" || true ;;
+        B|BACK)           return 0 ;;
+        Q|QUIT|EXIT)      return 3 ;;
+        *)                printf '  %s\n' "${R}Invalid action.${N}" ;;
+    esac
+    return 0
+}
+
+post_download_actions() {
+    # Returns 0 to download another, 3 to quit cleanly.
+    printf '\n'
+    printf '  %s\n' "${D}Saved in: ${DOWNLOAD_DIR}${N}"
+    if [[ -n "$LAST_DOWNLOADED_FILE" && -f "$LAST_DOWNLOADED_FILE" ]]; then
+        printf '  %s\n' "${D}File    : $(basename "$LAST_DOWNLOADED_FILE")${N}"
+    fi
+    printf '\n'
+    printf '  [O] Open in file manager   [L] Switch to file location (shell)\n'
+    printf '  [Y] Download another       [Q] Quit\n\n'
+
+    local next
+    while true; do
+        if ! read -r -p "  Next [Y/O/L/Q]: " next; then
+            printf '\n'
+            return 3
+        fi
+        next=$(_trim "$next")
+        case "${next^^}" in
+            O|OPEN|F|FM)
+                open_in_file_manager "$DOWNLOAD_DIR" "$LAST_DOWNLOADED_FILE" || true
+                printf '\n'
+                ;;
+            L|LOC|CD|S|SHELL)
+                switch_to_location "$DOWNLOAD_DIR" || true
+                printf '\n'
+                ;;
+            Y|YES)
+                return 0
+                ;;
+            ""|N|NO|Q|QUIT|EXIT)
+                return 3
+                ;;
+            *)
+                printf '  %s\n' "${R}Choose O (file manager), L (terminal shell), Y (another), or Q (quit).${N}"
+                ;;
+        esac
+    done
 }
 
 # =============================================================================
@@ -674,8 +1403,8 @@ PYEOF
 }
 
 # Parses yt-dlp output once and prints 11 tab-separated summary fields:
-#   newly_completed \t archive_skips \t error_count \t unavailable_errors \t
-#   other_errors \t zero_items \t interrupted \t non_retryable \t auth_failure \t bot_check \t title
+#   newly_completed \t archive_skips \t unavailable_errors \t other_errors \t
+#   zero_items \t interrupted \t non_retryable \t auth_failure \t bot_check \t title \t last_file
 inspect_ytdlp_output() {
     local out_file="$1" fallback_url="$2" audio_only_flag="${3:-0}"
     python3 - "$out_file" "$fallback_url" "$audio_only_flag" <<'PYEOF'
@@ -689,7 +1418,7 @@ try:
     with open(out_file, "r", encoding="utf-8", errors="replace") as f:
         raw = f.read()
 except OSError:
-    print(f"0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{fallback_url}")
+    print(f"0\t0\t0\t0\t0\t0\t0\t0\t0\t{fallback_url}\t-")
     sys.exit(0)
 
 raw = ANSI_RE.sub("", raw)
@@ -715,6 +1444,7 @@ UNAVAIL_ITEM_RE = re.compile(
 
 playlist_title = None
 single_title = None
+last_file = None
 newly_completed = set()
 archive_skips = 0
 error_lines = []
@@ -748,33 +1478,41 @@ for ln in lines:
     m = re.search(r'\[Merger\]\s+Merging formats into\s+"(.+)"', ln)
     if m:
         pending_single = None
-        t = clean_title(m.group(1))
+        path_val = m.group(1).strip()
+        t = clean_title(path_val)
         newly_completed.add(t)
         single_title = t
+        last_file = path_val
         continue
 
     m = re.search(r"\[ExtractAudio\]\s+Destination:\s+(.+)$", ln)
     if m:
         pending_single = None
-        t = clean_title(m.group(1))
+        path_val = m.group(1).strip().strip('"')
+        t = clean_title(path_val)
         newly_completed.add(t)
         single_title = t
+        last_file = path_val
         continue
 
     m = re.search(r"\[ExtractAudio\]\s+Not converting audio\s+(.+?);", ln)
     if m:
         pending_single = None
-        t = clean_title(m.group(1))
+        path_val = m.group(1).strip().strip('"')
+        t = clean_title(path_val)
         newly_completed.add(t)
         single_title = t
+        last_file = path_val
         continue
 
     m = re.search(r"\[download\]\s+(.+?)\s+has already been downloaded$", ln)
     if m:
         pending_single = None
-        t = clean_title(m.group(1))
+        path_val = m.group(1).strip().strip('"')
+        t = clean_title(path_val)
         newly_completed.add(t)
         single_title = t
+        last_file = path_val
         continue
 
     m = re.search(r"\[download\]\s+Destination:\s+(.+)$", ln)
@@ -790,9 +1528,9 @@ for ln in lines:
 
     if pending_single and re.match(r"^\[download\]\s+100(?:\.0)?%\s+of\b", ln):
         newly_completed.add(clean_title(pending_single))
+        last_file = pending_single.strip('"')
         pending_single = None
 
-error_count = len(error_lines)
 error_text = "\n".join(error_lines) if error_lines else text
 zero_items = 1 if "Downloading 0 items" in text else 0
 interrupted = 1 if any(
@@ -810,31 +1548,57 @@ auth_failure = 1 if re.search(
 ) else 0
 
 title = f"Playlist: {playlist_title}" if playlist_title else (single_title or fallback_url)
-title = title.replace("\t", " ").replace("\n", " ")
+title = title.replace("\t", " ").replace("\n", " ") or fallback_url
+file_out = (last_file or "-").replace("\t", " ").replace("\n", " ") or "-"
 
 print(
-    f"{len(newly_completed)}\t{archive_skips}\t{error_count}\t{unavailable_errors}\t"
-    f"{other_errors}\t{zero_items}\t{interrupted}\t{non_retryable}\t{auth_failure}\t{bot_check}\t{title}"
+    f"{len(newly_completed)}\t{archive_skips}\t{unavailable_errors}\t"
+    f"{other_errors}\t{zero_items}\t{interrupted}\t{non_retryable}\t{auth_failure}\t{bot_check}\t{title}\t{file_out}"
 )
 PYEOF
 }
 
 log_ytdlp_errors() {
-    local out_file="$1"
-    [[ -f "$out_file" ]] || return 0
+    local out_file="${1:-}" level="${2:-ERROR}"
+    [[ -n "$out_file" && -s "$out_file" ]] || return 0
     local line
     while IFS= read -r line; do
-        [[ -n "$line" ]] && log ERROR "yt-dlp: $line"
-    done < <(python3 - "$out_file" <<'PYEOF'
+        [[ -n "$line" ]] && log "$level" "yt-dlp: $line"
+    done < <(python3 - "$out_file" "$level" <<'PYEOF'
 import re, sys
+
+out_path, level = sys.argv[1:3]
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+PROG_RE = re.compile(r"^\[download\]\s+\d+(?:\.\d+)?%\s+of\b")
+
+with open(out_path, "r", encoding="utf-8", errors="replace") as f:
     raw = ANSI_RE.sub("", f.read())
-lines = [ln.strip() for ln in raw.replace("\r", "\n").splitlines() if ln.strip()]
-errs = [ln for ln in lines if ln.startswith("ERROR:")]
-if not errs:
-    errs = [ln for ln in lines if "No supported JavaScript runtime" not in ln][-10:]
-for ln in errs[:50]:
+
+raw_lines = [ln.strip() for ln in raw.replace("\r", "\n").splitlines() if ln.strip()]
+collapsed = []
+for ln in raw_lines:
+    if "No supported JavaScript runtime" in ln:
+        continue
+    if PROG_RE.match(ln) and collapsed and PROG_RE.match(collapsed[-1]):
+        collapsed[-1] = ln
+    else:
+        collapsed.append(ln)
+
+errs = [ln for ln in collapsed if ln.startswith("ERROR:")]
+warns = [ln for ln in collapsed if ln.startswith("WARNING:")]
+
+if errs and level == "ERROR":
+    out = warns[-10:] + errs[:50]
+else:
+    tail = collapsed[-10:]
+    tail_set = set(tail)
+    important = [
+        ln for ln in collapsed[:-10]
+        if ln.startswith(("WARNING:", "ERROR:")) and ln not in tail_set
+    ][-20:]
+    out = important + tail
+
+for ln in out[:50]:
     print(ln)
 PYEOF
 )
@@ -891,6 +1655,7 @@ PYEOF
 
 start_download() {
     local url="$1" profile="$2" dir="$3" saved_playlist_mode="${4:-}"
+    LAST_DOWNLOADED_FILE=""
 
     if ! is_valid_profile "$profile"; then
         log ERROR "Unknown profile: $profile"
@@ -941,15 +1706,20 @@ start_download() {
         else
             printf '\n  %s\n' "${Y}Playlist parameter detected in URL.${N}"
             printf '  [1] Single video (default)\n'
-            printf '  [2] Full playlist\n\n'
+            printf '  [2] Full playlist\n'
+            printf '  [B] Back to menu   [Q] Quit\n\n'
             local pl_choice
-            read -r -p "  Choice [1]: " pl_choice || pl_choice="1"
-            if [[ "$pl_choice" == "2" ]]; then
-                playlist_flag="--yes-playlist"
-                log INFO "Playlist mode enabled."
-            else
-                log INFO "Single video mode selected."
+            if ! read -r -p "  Choice [1]: " pl_choice; then
+                printf '\n'
+                return 3
             fi
+            pl_choice=$(_trim "$pl_choice")
+            case "${pl_choice^^}" in
+                2)           playlist_flag="--yes-playlist"; log INFO "Playlist mode enabled." ;;
+                B|BACK)      return 2 ;;
+                Q|QUIT|EXIT) return 3 ;;
+                *)           log INFO "Single video mode selected." ;;
+            esac
         fi
     fi
 
@@ -961,11 +1731,15 @@ start_download() {
 
     log INFO "Download started - URL: $url  Profile: $profile  Playlist: $pl_state"
     save_state "$url" "$profile" "$dir" "$pl_state"
+    IN_DOWNLOAD=true
 
     local -a core=(
         --format "$fmt"
         --ffmpeg-location "$ffmpeg_dir"
         --continue
+        --socket-timeout 30
+        --retries 5
+        --fragment-retries 5
         "$playlist_flag"
         --embed-thumbnail
         --embed-metadata
@@ -1014,17 +1788,46 @@ start_download() {
         fi
         run_args+=(-- "$url")
 
-        : > "$out_file"
-        set +e
-        "$ytdlp" "${run_args[@]}" 9>&- 2>&1 | tee "$out_file"
-        local exit_code=${PIPESTATUS[0]}
-        set -e
+        local pipe_dir pipe_file
+        pipe_dir=$(mktemp -d "${CACHE_DIR}/ytdlp_pipe.XXXXXX")
+        pipe_file="$pipe_dir/fifo"
+        if command -v mkfifo &>/dev/null; then
+            mkfifo -m 600 "$pipe_file"
+        else
+            python3 -c 'import os,sys; os.mkfifo(sys.argv[1], 0o600)' "$pipe_file"
+        fi
+        CURRENT_PIPE_DIR="$pipe_dir"
 
-        local newly_completed archive_skips error_count unavailable_errors other_errors
-        local zero_items interrupted non_retryable auth_failure bot_check title
-        IFS=$'\t' read -r newly_completed archive_skips error_count unavailable_errors other_errors \
-            zero_items interrupted non_retryable auth_failure bot_check title \
+        : > "$out_file"
+        tee "$out_file" < "$pipe_file" 9>&- &
+        TEE_PID=$!
+
+        YTDLP_IN_OWN_PGID=false
+        if command -v setsid &>/dev/null; then
+            YTDLP_IN_OWN_PGID=true
+            setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
+        else
+            "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
+        fi
+        YTDLP_PID=$!
+
+        set +e
+        wait "$YTDLP_PID"
+        local exit_code=$?
+        wait "$TEE_PID" 2>/dev/null || true
+        set -e
+        YTDLP_PID=""
+        TEE_PID=""
+        YTDLP_IN_OWN_PGID=false
+        rm -rf "$pipe_dir"
+        CURRENT_PIPE_DIR=""
+
+        local newly_completed archive_skips unavailable_errors other_errors
+        local zero_items interrupted non_retryable auth_failure bot_check title last_file
+        IFS=$'\t' read -r newly_completed archive_skips unavailable_errors other_errors \
+            zero_items interrupted non_retryable auth_failure bot_check title last_file \
             < <(inspect_ytdlp_output "$out_file" "$url" "$audio_only_flag")
+        [[ "$last_file" == "-" ]] && last_file=""
         local total_completed=$((newly_completed + archive_skips))
 
         if [[ $exit_code -eq 0 ]]; then
@@ -1034,18 +1837,25 @@ start_download() {
                 printf '\n  %s\n' "${R}Download failed - no media found at that URL.${N}"
                 printf '  %s\n'   "${D}Check that the URL is valid and not backslash-escaped.${N}"
                 clear_state
+                IN_DOWNLOAD=false
                 rm -f "$out_file"; CURRENT_OUT_FILE=""
                 return 1
             fi
             log INFO "Download completed: $title"
             printf '\n  %s\n' "${G}Download complete!${N}"
+            if ! $is_playlist && [[ -n "$last_file" && -f "$last_file" ]]; then
+                LAST_DOWNLOADED_FILE="$last_file"
+            fi
             save_history "$title" "$url" "$profile" "$dir" "completed"
             clear_state
+            IN_DOWNLOAD=false
             success=true
         elif [[ $exit_code -eq 130 || "$interrupted" -eq 1 ]]; then
+            log_ytdlp_errors "$out_file" WARN
             printf '\n  %s\n' "${Y}Download interrupted by user.${N}"
             printf '  %s\n'   "${D}State preserved - run again to resume.${N}"
             log WARN "Download interrupted by user; state preserved."
+            IN_DOWNLOAD=false
             rm -f "$out_file"; CURRENT_OUT_FILE=""
             return 130
         elif $is_playlist && [[ "$total_completed" -gt 0 && "$other_errors" -eq 0 && "$bot_check" -eq 0 && "$unavailable_errors" -gt 0 ]]; then
@@ -1060,6 +1870,7 @@ start_download() {
             printf '  %s\n'   "${D}Check logs/ for details on skipped items.${N}"
             save_history "$title" "$url" "$profile" "$dir" "partial"
             clear_state
+            IN_DOWNLOAD=false
             success=true
         elif [[ "$non_retryable" -eq 1 && "$auth_failure" -eq 0 && "$total_completed" -eq 0 ]]; then
             log_ytdlp_errors "$out_file"
@@ -1067,6 +1878,7 @@ start_download() {
             printf '\n  %s\n' "${R}Download failed - URL is invalid, unsupported, or unavailable.${N}"
             printf '  %s\n'   "${D}Check logs/ for details.${N}"
             clear_state
+            IN_DOWNLOAD=false
             rm -f "$out_file"; CURRENT_OUT_FILE=""
             return 1
         else
@@ -1083,6 +1895,7 @@ start_download() {
                     printf '  %s\n'   "${D}Make sure you are signed in to the site in $cookie_browser.${N}"
                     log ERROR "Auth failure persisted with cookies ($cookie_browser)."
                     clear_state
+                    IN_DOWNLOAD=false
                     rm -f "$out_file"; CURRENT_OUT_FILE=""
                     return 1
                 elif [[ -z "$cookie_browser" ]]; then
@@ -1090,6 +1903,7 @@ start_download() {
                     printf '  %s\n'   "${Y}Install Firefox or Brave/Chrome and sign in to enable cookie fallback.${N}"
                     log ERROR "Auth failure; no browser available for cookie fallback."
                     clear_state
+                    IN_DOWNLOAD=false
                     rm -f "$out_file"; CURRENT_OUT_FILE=""
                     return 1
                 elif $HEADLESS_MODE; then
@@ -1101,35 +1915,60 @@ start_download() {
                         printf '\n  %s\n' "${R}Sign-in required. Headless mode skips cookie retry unless MR_ROBOTO_COOKIES=yes.${N}"
                         log ERROR "Auth failure in headless mode; cookie fallback disabled."
                         clear_state
+                        IN_DOWNLOAD=false
                         rm -f "$out_file"; CURRENT_OUT_FILE=""
                         return 1
                     fi
                 else
                     printf '\n  %s\n' "${Y}Download failed. Sign-in required.${N}"
                     local try_auth
-                    read -r -p "  Retry with $cookie_browser cookies? [Y/N]: " try_auth || try_auth="N"
-                    if [[ "$try_auth" =~ ^[Yy] ]]; then
-                        use_cookies=true
-                        [[ $attempt -eq $max ]] && max=$((max + 1))
-                        log INFO "Cookie fallback enabled: $cookie_browser"
-                    else
-                        printf '  %s\n' "${R}Download failed. Check logs/ for details.${N}"
+                    if ! read -r -p "  Retry with $cookie_browser cookies? [Y/N]: " try_auth; then
+                        printf '\n'
                         clear_state
+                        IN_DOWNLOAD=false
                         rm -f "$out_file"; CURRENT_OUT_FILE=""
-                        return 1
+                        return 3
                     fi
+                    try_auth=$(_trim "$try_auth")
+                    case "${try_auth^^}" in
+                        Y|YES)
+                            use_cookies=true
+                            [[ $attempt -eq $max ]] && max=$((max + 1))
+                            log INFO "Cookie fallback enabled: $cookie_browser"
+                            ;;
+                        Q|QUIT|EXIT)
+                            clear_state
+                            IN_DOWNLOAD=false
+                            rm -f "$out_file"; CURRENT_OUT_FILE=""
+                            return 3
+                            ;;
+                        *)
+                            printf '  %s\n' "${R}Download failed. Check logs/ for details.${N}"
+                            clear_state
+                            IN_DOWNLOAD=false
+                            rm -f "$out_file"; CURRENT_OUT_FILE=""
+                            return 1
+                            ;;
+                    esac
                 fi
             elif [[ $attempt -lt $max ]]; then
                 local retry_delay="${MR_ROBOTO_RETRY_DELAY:-5}"
                 [[ "$retry_delay" =~ ^[0-9]+$ ]] || retry_delay=5
                 printf '\n  %s\n' "${Y}Retrying in ${retry_delay} seconds...${N}"
                 if (( retry_delay > 0 )); then
-                    sleep "$retry_delay"
+                    YTDLP_IN_OWN_PGID=false
+                    sleep "$retry_delay" 9>&- &
+                    YTDLP_PID=$!
+                    set +e
+                    wait "$YTDLP_PID"
+                    set -e
+                    YTDLP_PID=""
                 fi
             else
                 printf '\n  %s\n' "${R}Download failed after $max attempts.${N}"
                 printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
                 log ERROR "Download failed after $max attempts; state preserved for resume."
+                IN_DOWNLOAD=false
                 rm -f "$out_file"; CURRENT_OUT_FILE=""
                 return 1
             fi
@@ -1138,6 +1977,7 @@ start_download() {
         attempt=$((attempt + 1))
     done
 
+    IN_DOWNLOAD=false
     rm -f "$out_file"
     CURRENT_OUT_FILE=""
     if $success; then
@@ -1152,54 +1992,166 @@ start_download() {
 # =============================================================================
 
 start_interactive() {
-    check_resume
+    local resume_rc=0
+    check_resume || resume_rc=$?
+    if [[ $resume_rc -eq 3 ]]; then
+        printf '  %s\n\n' "${C}Goodbye.${N}"
+        return 0
+    elif [[ $resume_rc -eq 130 ]]; then
+        exit 130
+    fi
 
     while true; do
         show_menu
         local choice
-        read -r -p "  Choice: " choice || break
+        if ! read -r -p "  Choice: " choice; then
+            printf '\n  %s\n\n' "${C}Goodbye.${N}"
+            break
+        fi
+        choice=$(_trim "$choice")
 
         local profile=""
         case "${choice^^}" in
-            1|U) profile="ultra"      ;;
-            2|H) profile="high"       ;;
-            3|M) profile="mobile"     ;;
-            4|F) profile="audio-flac" ;;
-            5|O) profile="audio-opus" ;;
-            6|P) profile="audio-mp3"  ;;
-            7)   show_history; continue ;;
-            Q)   printf '  %s\n\n' "${C}Goodbye.${N}"; return 0 ;;
-            *)   printf '  %s\n' "${R}Invalid choice - try again.${N}"; continue ;;
+            1|U|ULTRA)     profile="ultra"      ;;
+            2|H|HIGH)      profile="high"       ;;
+            3|M|MOBILE)    profile="mobile"     ;;
+            4|F|FLAC)      profile="audio-flac" ;;
+            5|O|OPUS)      profile="audio-opus" ;;
+            6|P|MP3)       profile="audio-mp3"  ;;
+            7|HISTORY)     show_history; continue ;;
+            8|L|LOC|FILES)
+                local loc_menu_rc=0
+                open_location_menu || loc_menu_rc=$?
+                if [[ $loc_menu_rc -eq 3 ]]; then
+                    printf '  %s\n\n' "${C}Goodbye.${N}"
+                    return 0
+                fi
+                continue
+                ;;
+            9|UPDATE)
+                update_tools || true
+                continue
+                ;;
+            Q|QUIT|EXIT|0) printf '  %s\n\n' "${C}Goodbye.${N}"; return 0 ;;
+            *)             printf '  %s\n' "${R}Invalid choice - try again.${N}"; continue ;;
         esac
 
         printf '\n'
         local raw_url
-        read -r -p "  Enter media URL: " raw_url || break
-        local url="$raw_url"
-        url="${url#"${url%%[![:space:]]*}"}"
-        url="${url%"${url##*[![:space:]]}"}"
+        if ! read -r -p "  Enter media URL (or 'b' for menu, 'q' to quit): " raw_url; then
+            printf '\n  %s\n\n' "${C}Goodbye.${N}"
+            break
+        fi
+        local url
+        url=$(_trim "$raw_url")
+        case "${url^^}" in
+            ""|B|BACK)   continue ;;
+            Q|QUIT|EXIT) printf '  %s\n\n' "${C}Goodbye.${N}"; return 0 ;;
+        esac
 
         if ! validate_url "$url"; then
             printf '  %s\n' "${R}Invalid URL. Must start with http:// or https://${N}"
             continue
         fi
 
-        select_download_location "$profile"
-        start_download "$url" "$profile" "$DOWNLOAD_DIR" || true
+        local loc_rc=0
+        select_download_location "$profile" || loc_rc=$?
+        if [[ $loc_rc -eq 2 ]]; then
+            continue
+        elif [[ $loc_rc -eq 3 ]]; then
+            printf '  %s\n\n' "${C}Goodbye.${N}"
+            return 0
+        fi
+
+        local dl_rc=0
+        start_download "$url" "$profile" "$DOWNLOAD_DIR" || dl_rc=$?
+        if [[ $dl_rc -eq 2 ]]; then
+            continue
+        elif [[ $dl_rc -eq 3 ]]; then
+            printf '  %s\n\n' "${C}Goodbye.${N}"
+            return 0
+        elif [[ $dl_rc -eq 130 ]]; then
+            exit 130
+        elif [[ $dl_rc -eq 0 ]]; then
+            if $OPEN_AFTER_DOWNLOAD; then
+                open_in_file_manager "$DOWNLOAD_DIR" "$LAST_DOWNLOADED_FILE" || true
+            fi
+            local post_rc=0
+            post_download_actions || post_rc=$?
+            if [[ $post_rc -eq 3 ]]; then
+                printf '  %s\n\n' "${C}Goodbye.${N}"
+                break
+            fi
+            continue
+        fi
 
         printf '\n'
         local again
-        read -r -p "  Download another? [Y/N]: " again || break
-        [[ "${again^^}" == "Y" ]] || { printf '  %s\n\n' "${C}Goodbye.${N}"; break; }
+        if ! read -r -p "  Download another? [Y/N]: " again; then
+            printf '\n  %s\n\n' "${C}Goodbye.${N}"
+            break
+        fi
+        again=$(_trim "$again")
+        case "${again^^}" in
+            Y|YES) ;;
+            *)     printf '  %s\n\n' "${C}Goodbye.${N}"; break ;;
+        esac
     done
 }
 
 main() {
-    if [[ $# -gt 0 ]]; then
+    local -a positional=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -V|--version)
+                printf 'Mr. Roboto v%s\n' "$VERSION"
+                exit 0
+                ;;
+            -o|--open)
+                OPEN_AFTER_DOWNLOAD=true
+                shift
+                ;;
+            -u|--update)
+                UPDATE_TOOLS=true
+                shift
+                ;;
+            --)
+                shift
+                while [[ $# -gt 0 ]]; do
+                    positional+=("$1")
+                    shift
+                done
+                ;;
+            -*)
+                printf '%s\n' "${R}[ERROR] Unknown option: $1${N}" >&2
+                printf '%s\n' "Run './roboto.sh --help' for usage." >&2
+                exit 1
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if (( ${#positional[@]} > 3 )); then
+        printf '%s\n' "${R}[ERROR] Too many arguments (expected: <url> [profile] [output_dir]).${N}" >&2
+        printf '%s\n' "Run './roboto.sh --help' for usage." >&2
+        exit 1
+    fi
+
+    if (( ${#positional[@]} > 0 )); then
         HEADLESS_MODE=true
-        local url="$1" profile="${2:-high}" custom_dir="${3:-}"
+        local url="${positional[0]}"
+        local profile="${positional[1]:-high}"
+        local custom_dir="${positional[2]:-}"
         if ! validate_url "$url"; then
             printf '%s\n' "${R}[ERROR] Invalid URL: $url${N}" >&2
+            printf '%s\n' "Run './roboto.sh --help' for usage." >&2
             exit 1
         fi
         if ! is_valid_profile "$profile"; then
@@ -1208,12 +2160,27 @@ main() {
         fi
         init_env
         check_deps
+        if $UPDATE_TOOLS; then
+            update_tools || true
+        fi
         show_banner
         select_download_location "$profile" "$custom_dir"
         local rc=0
         start_download "$url" "$profile" "$DOWNLOAD_DIR" || rc=$?
+        if [[ $rc -eq 0 ]] && $OPEN_AFTER_DOWNLOAD; then
+            open_in_file_manager "$DOWNLOAD_DIR" "$LAST_DOWNLOADED_FILE" || true
+        fi
         log INFO "Session ended."
         exit "$rc"
+    fi
+
+    if $UPDATE_TOOLS; then
+        init_env
+        check_deps
+        local upd_rc=0
+        update_tools || upd_rc=$?
+        log INFO "Session ended."
+        exit "$upd_rc"
     fi
 
     init_env

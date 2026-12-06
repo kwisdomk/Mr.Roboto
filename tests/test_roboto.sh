@@ -53,10 +53,25 @@ exit 0
 EOF
     chmod +x "$dir/bin/$TEST_ARCH/ffmpeg"
 
+    cat > "$dir/bin/$TEST_ARCH/deno" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    echo "deno 2.1.0 (release, x86_64-unknown-linux-gnu)"
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$dir/bin/$TEST_ARCH/deno"
+
     cat > "$dir/bin/$TEST_ARCH/yt-dlp" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "--version" ]]; then
-    echo "2026.11.01-mock"
+    echo "2026.12.01-mock"
+    exit 0
+fi
+if [[ "${1:-}" == "-U" || "${1:-}" == "--update" ]]; then
+    echo "Latest version: stable@2026.12.01-mock from yt-dlp/yt-dlp"
+    echo "yt-dlp is up to date (stable@2026.12.01-mock)"
     exit 0
 fi
 
@@ -105,6 +120,27 @@ case "${MOCK_SCENARIO:-single_ok}" in
         sleep 2
         echo '[Merger] Merging formats into "/tmp/Slow Video.mp4"'
         exit 0
+        ;;
+    ignore_sigint)
+        trap '' INT
+        sleep 10
+        exit 1
+        ;;
+    throttled_sigint)
+        trap '' INT
+        echo 'ERROR: [youtube] item1: Private video.'
+        echo '[info] rEQjDu_obOg: Downloading 1 format(s): 137+140'
+        echo 'WARNING: [youtube] nsig extraction failed: Some formats may be missing'
+        for n in 1 2 3 4 5 6 7 8 9 10 11; do
+            echo "[download] Extracting metadata chunk ${n}"
+        done
+        for pct in 10.0 15.2 21.4 29.8 38.5; do
+            printf '[download]  %s%% of 100.00MiB at 24.0KiB/s ETA 42:10\r' "$pct"
+        done
+        printf '\n'
+        touch "${MOCK_READY_FILE:-/dev/null}" 2>/dev/null || true
+        sleep 10
+        exit 1
         ;;
     audio_mp3_ok)
         echo '[download] Destination: /tmp/Track One.webm'
@@ -530,6 +566,7 @@ assert_contains "auto-detects active Brave profile over unused Firefox binary" \
 
 # 22. JS runtime auto-detection picks node when deno is absent (isolated from host /usr/bin/deno)
 sb=$(make_sandbox t_js_runtime)
+rm -f "$sb/bin/$TEST_ARCH/deno"
 mkdir -p "$sb/jsbin" "$sb/sysbin" "$sb/emptyhome"
 for cmd in awk bash cat date dirname env find flock mkdir mktemp python3 rm sleep tee uname; do
     cmd_path=$(command -v "$cmd" 2>/dev/null || true)
@@ -669,6 +706,372 @@ HOME="$fake_home" MR_ROBOTO_HOME="$sb" MR_ROBOTO_COOKIES="yes" \
     bash "$ROBOTO" "https://youtube.com/watch?v=depth1" high "$sb/out" >/dev/null
 assert_contains "ignores nested non-Network Cookies file and selects profile dir" \
     "--cookies-from-browser brave:$fake_home/.config/BraveSoftware/Brave-Browser/Default" "$(tail -n 1 "$args_log")"
+
+# 30. CLI flags: --help, -h, --version, -V, unknown option, and --help while locked
+sb=$(make_sandbox t_cli_flags)
+help_out=$(MR_ROBOTO_HOME="$sb" bash "$ROBOTO" --help 2>&1)
+assert_eq "--help exits 0" "0" "$?"
+assert_contains "--help shows usage" "Usage:" "$help_out"
+assert_contains "--help documents --open" "--open" "$help_out"
+
+short_help=$(MR_ROBOTO_HOME="$sb" bash "$ROBOTO" -h 2>&1)
+assert_eq "-h exits 0" "0" "$?"
+assert_contains "-h shows usage" "Usage:" "$short_help"
+
+ver_out=$(MR_ROBOTO_HOME="$sb" bash "$ROBOTO" --version 2>&1)
+assert_eq "--version exits 0" "0" "$?"
+assert_contains "--version prints Mr. Roboto version" "Mr. Roboto v" "$ver_out"
+
+set +e
+bad_flag_out=$(MR_ROBOTO_HOME="$sb" bash "$ROBOTO" --unknown-flag 2>&1)
+bad_flag_rc=$?
+set -e
+assert_eq "unknown flag exits 1" "1" "$bad_flag_rc"
+assert_contains "unknown flag prints error and help hint" "Unknown option: --unknown-flag" "$bad_flag_out"
+
+# --help works even while another instance holds the lock
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="slow_lock" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=lockhelp" high "$sb/out" >/dev/null 2>&1 &
+bg_pid=$!
+sleep 0.3
+help_locked=$(MR_ROBOTO_HOME="$sb" bash "$ROBOTO" --help 2>&1)
+help_locked_rc=$?
+wait "$bg_pid"
+assert_eq "--help succeeds while another instance holds lock" "0" "$help_locked_rc"
+assert_contains "--help output intact while locked" "Usage:" "$help_locked"
+
+# 31. Interactive quit/back/EOF behavior (no stray ./q dir, resume Q preserves session.json)
+sb=$(make_sandbox t_exit_prompts)
+out=$(printf 'exit\n' | MR_ROBOTO_HOME="$sb" bash "$ROBOTO" 2>&1)
+assert_eq "typing 'exit' at main menu exits 0" "0" "$?"
+assert_contains "typing 'exit' prints Goodbye" "Goodbye." "$out"
+
+out=$(printf '2\nq\n' | MR_ROBOTO_HOME="$sb" bash "$ROBOTO" 2>&1)
+assert_eq "typing 'q' at URL prompt exits 0" "0" "$?"
+assert_contains "typing 'q' at URL prompt prints Goodbye" "Goodbye." "$out"
+
+mkdir -p "$sb/cwd"
+args_log="$sb/args.log"
+out=$(cd "$sb/cwd" && printf '2\nhttps://youtube.com/watch?v=qpath\nq\n' | \
+    MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" 2>&1)
+assert_eq "typing 'q' at Path prompt exits 0" "0" "$?"
+assert_eq "typing 'q' at Path prompt does not create ./q" "0" "$([[ -d "$sb/cwd/q" ]] && echo 1 || echo 0)"
+assert_eq "typing 'q' at Path prompt does not start download" "0" "$([[ -f "$args_log" ]] && echo 1 || echo 0)"
+
+out=$(printf '2\nhttps://youtube.com/watch?v=eofpath\n' | \
+    MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" 2>&1)
+assert_eq "EOF at Path prompt exits 0" "0" "$?"
+assert_eq "EOF at Path prompt does not start download" "0" "$([[ -f "$args_log" ]] && echo 1 || echo 0)"
+
+# Typing Q at resume prompt exits cleanly and keeps session.json intact
+mkdir -p "$sb/state"
+python3 - "$sb/state/session.json" "$sb/out" <<'PYEOF'
+import json, sys
+from datetime import datetime, timezone
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "url": "https://youtube.com/watch?v=keepres",
+        "profile": "high",
+        "downloadDir": sys.argv[2],
+        "playlistMode": "no",
+        "status": "in_progress",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "pid": 9999999,
+    }, f)
+PYEOF
+out=$(printf 'Q\n' | MR_ROBOTO_HOME="$sb" bash "$ROBOTO" 2>&1)
+assert_eq "typing Q at resume prompt exits 0" "0" "$?"
+assert_eq "typing Q at resume prompt preserves session.json" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+assert_contains "typing Q at resume prompt prints Goodbye" "Goodbye." "$out"
+
+# 32. SIGINT terminates even a SIGINT-ignoring child and cleans up cache/ytdlp_pipe.*
+sb=$(make_sandbox t_sigint_stubborn)
+sig_rc=$(python3 - "$ROBOTO" "$sb" <<'PYEOF'
+import os, signal, subprocess, sys, time
+
+roboto, sb = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["MR_ROBOTO_HOME"] = sb
+env["MOCK_SCENARIO"] = "ignore_sigint"
+
+def reset_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.setsid()
+
+p = subprocess.Popen(
+    ["bash", roboto, "https://youtube.com/watch?v=stubborn1", "high", f"{sb}/out"],
+    env=env,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    preexec_fn=reset_signals,
+)
+deadline = time.time() + 5
+while time.time() < deadline:
+    cache_dir = os.path.join(sb, "cache")
+    if os.path.isdir(cache_dir) and any(n.startswith("ytdlp_pipe.") for n in os.listdir(cache_dir)):
+        break
+    time.sleep(0.05)
+
+time.sleep(0.15)
+os.killpg(p.pid, signal.SIGINT)
+print(p.wait(timeout=5))
+PYEOF
+)
+assert_eq "SIGINT kills stubborn SIGINT-ignoring child and exits 130" "130" "$sig_rc"
+assert_eq "SIGINT cleans up cache/ytdlp_pipe.*" "0" "$(find "$sb/cache" -name 'ytdlp_pipe.*' | wc -l)"
+assert_eq "SIGINT cleans up cache/ytdlp_out.*" "0" "$(find "$sb/cache" -name 'ytdlp_out.*' | wc -l)"
+
+# 33. xdg-user-dir returning $HOME falls back to $HOME/Videos instead of $HOME
+sb=$(make_sandbox t_xdg_home)
+mkdir -p "$sb/fakehome" "$sb/xdgbin"
+cat > "$sb/xdgbin/xdg-user-dir" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$HOME"
+EOF
+chmod +x "$sb/xdgbin/xdg-user-dir"
+args_log="$sb/args.log"
+HOME="$sb/fakehome" PATH="$sb/xdgbin:$PATH" MR_ROBOTO_HOME="$sb" \
+    MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=xdg1" high >/dev/null
+assert_contains "xdg-user-dir returning HOME falls back to HOME/Videos" \
+    "--output $sb/fakehome/Videos/" "$(cat "$args_log")"
+
+# 34. File manager (--open, post-download [O]/[L], menu [8], history Location, lock FD 9 isolation)
+sb=$(make_sandbox t_file_manager)
+fm_log="$sb/fm.log"
+fm_pid_file="$sb/fm.pid"
+cat > "$sb/mock_fm" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$MOCK_FM_PID_FILE"
+printf 'FM:%s\n' "$*" >> "$MOCK_FM_LOG"
+sleep 1.5
+EOF
+chmod +x "$sb/mock_fm"
+
+# --open launches file manager detached WITHOUT holding roboto.lock FD 9
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MR_ROBOTO_FILE_MANAGER="$sb/mock_fm" \
+    MOCK_FM_LOG="$fm_log" MOCK_FM_PID_FILE="$fm_pid_file" \
+    bash "$ROBOTO" --open "https://youtube.com/watch?v=fm1" high "$sb/out" >/dev/null
+assert_eq "--open download exits 0" "0" "$?"
+sleep 0.2
+assert_contains "--open invokes file manager with output dir" "FM:$sb/out" "$(cat "$fm_log")"
+
+# While detached mock_fm is still running (sleeping 1.5s), a second roboto run must NOT be blocked by lock
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=fm2" high "$sb/out" >/dev/null
+assert_eq "detached file manager does not hold lock FD 9" "0" "$?"
+if [[ -f "$fm_pid_file" ]]; then
+    kill "$(cat "$fm_pid_file")" 2>/dev/null || true
+fi
+
+# Interactive post-download [O] (file manager) and [L] (switch to terminal shell at location)
+shell_log="$sb/shell.log"
+cat > "$sb/mock_shell" <<'EOF'
+#!/usr/bin/env bash
+printf 'SHELL_PWD:%s\n' "$PWD" >> "$MOCK_SHELL_LOG"
+EOF
+chmod +x "$sb/mock_shell"
+
+: > "$fm_log"
+out=$(printf '2\nhttps://youtube.com/watch?v=post1\n%s\nO\nL\nQ\n' "$sb/out" | \
+    MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" \
+    MR_ROBOTO_FILE_MANAGER="$sb/mock_fm" MOCK_FM_LOG="$fm_log" MOCK_FM_PID_FILE="$fm_pid_file" \
+    SHELL="$sb/mock_shell" MOCK_SHELL_LOG="$shell_log" \
+    bash "$ROBOTO" 2>&1)
+assert_eq "post-download [O] and [L] flow exits 0" "0" "$?"
+sleep 0.2
+assert_contains "post-download [O] opens output dir in file manager" "FM:$sb/out" "$(cat "$fm_log")"
+assert_contains "post-download [L] switches shell PWD to output dir" "SHELL_PWD:$sb/out" "$(cat "$shell_log")"
+if [[ -f "$fm_pid_file" ]]; then
+    kill "$(cat "$fm_pid_file")" 2>/dev/null || true
+fi
+
+# Main menu [8] opens last download location from history in shell, and [7] prints Location without ANSI
+: > "$shell_log"
+out=$(printf '7\n8\n1\n2\nQ\n' | \
+    MR_ROBOTO_HOME="$sb" SHELL="$sb/mock_shell" MOCK_SHELL_LOG="$shell_log" \
+    bash "$ROBOTO" 2>&1)
+assert_eq "menu [7] + [8] flow exits 0" "0" "$?"
+assert_contains "history displays saved Location" "Location: $sb/out" "$out"
+assert_contains "menu [8] switches shell to last history location" "SHELL_PWD:$sb/out" "$(cat "$shell_log")"
+
+# 35. Portable Deno auto-bootstrap, graceful offline fallback, MR_ROBOTO_JS_RUNTIME=none, and --socket-timeout
+sb=$(make_sandbox t_deno_bootstrap)
+rm -f "$sb/bin/$TEST_ARCH/deno"
+mkdir -p "$sb/curlbin" "$sb/sysbin" "$sb/emptyhome"
+for cmd in awk bash cat chmod cp date dirname env find flock mkdir mkfifo mktemp mv python3 rm setsid sleep tee uname; do
+    cmd_path=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$cmd_path" ]] && ln -s "$cmd_path" "$sb/sysbin/$cmd"
+done
+
+deno_zip="$sb/mock_deno.zip"
+python3 - "$deno_zip" <<'PYEOF'
+import zipfile, sys
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    zf.writestr("deno", "#!/usr/bin/env bash\necho 'deno 2.2.0-bootstrapped'\n")
+PYEOF
+
+cat > "$sb/curlbin/curl" <<'EOF'
+#!/usr/bin/env bash
+[[ "${MOCK_CURL_FAIL:-0}" == "1" ]] && exit 1
+if [[ "$*" == *"-fsSLI"* && -n "${MOCK_DENO_LATEST_TAG:-}" ]]; then
+    printf 'https://github.com/denoland/deno/releases/tag/%s' "$MOCK_DENO_LATEST_TAG"
+    exit 0
+fi
+dest=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-o" ]]; then dest="$2"; shift 2; else shift; fi
+done
+[[ -n "${MOCK_CURL_DL_LOG:-}" ]] && printf '%s\n' "$dest" >> "$MOCK_CURL_DL_LOG"
+cat "$MOCK_DENO_ZIP" > "$dest"
+EOF
+chmod +x "$sb/curlbin/curl"
+
+args_log="$sb/args.log"
+HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_DENO_ZIP="$deno_zip" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=deno1" high "$sb/out" >/dev/null
+assert_eq "auto-bootstraps bin/<arch>/deno from zip" "1" "$([[ -x "$sb/bin/$TEST_ARCH/deno" ]] && echo 1 || echo 0)"
+assert_contains "passes bootstrapped deno to --js-runtimes" "--js-runtimes deno:$sb/bin/$TEST_ARCH/deno" "$(cat "$args_log")"
+assert_contains "passes --socket-timeout 30 to yt-dlp" "--socket-timeout 30" "$(cat "$args_log")"
+assert_eq "cleans up cache/deno.zip.* after bootstrap" "0" "$(find "$sb/cache" -name 'deno.zip.*' | wc -l)"
+
+# Offline fallback when Deno download fails: degrades cleanly with WARN, download still succeeds
+rm -f "$sb/bin/$TEST_ARCH/deno" "$sb/logs"/session_*.log
+HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_CURL_FAIL=1 MOCK_SCENARIO="single_ok" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=deno2" high "$sb/out" >/dev/null 2>&1
+assert_eq "download still succeeds when Deno auto-install fails" "0" "$?"
+log_txt=$(cat "$sb/logs"/session_*.log)
+assert_contains "logs Deno download failure warning" "[WARN] Failed to download Deno archive" "$log_txt"
+assert_contains "logs missing JS runtime warning on fallback" "[WARN] No JS runtime" "$log_txt"
+
+# MR_ROBOTO_JS_RUNTIME=none skips bootstrap and suppresses false warning
+rm -f "$sb/logs"/session_*.log
+HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MR_ROBOTO_JS_RUNTIME="none" MOCK_CURL_FAIL=1 MOCK_SCENARIO="single_ok" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=deno3" high "$sb/out" >/dev/null 2>&1
+log_txt=$(cat "$sb/logs"/session_*.log)
+assert_contains "logs JS runtime disabled when set to none" "JS runtime disabled via MR_ROBOTO_JS_RUNTIME=none" "$log_txt"
+assert_eq "does not warn when MR_ROBOTO_JS_RUNTIME=none" "0" "$(grep -c 'No JS runtime' <<< "$log_txt" || true)"
+
+# 36. --update CLI flag updates tools without wiping saved resume state
+mkdir -p "$sb/state"
+printf '{"url":"https://youtube.com/watch?v=keep","profile":"high","status":"in_progress"}\n' > "$sb/state/session.json"
+HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_DENO_ZIP="$deno_zip" \
+    bash "$ROBOTO" --update >/dev/null
+assert_eq "--update exits 0" "0" "$?"
+assert_eq "--update installs/updates Deno" "1" "$([[ -x "$sb/bin/$TEST_ARCH/deno" ]] && echo 1 || echo 0)"
+assert_eq "--update preserves session.json" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
+# --update skips re-downloading Deno when already on latest version (ISS-006)
+curl_dl_log="$sb/curl_dl.log"
+: > "$curl_dl_log"
+upd_noop_out=$(HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_DENO_ZIP="$deno_zip" MOCK_DENO_LATEST_TAG="v2.2.0-bootstrapped" MOCK_CURL_DL_LOG="$curl_dl_log" \
+    bash "$ROBOTO" --update 2>&1)
+assert_eq "--update skips Deno download when up to date" "0" "$(wc -l < "$curl_dl_log")"
+assert_contains "--update reports Deno up to date" "Deno: 2.2.0-bootstrapped (up to date)" "$upd_noop_out"
+
+# Offline --update failure does not falsely claim yt-dlp installed
+rm -f "$sb/bin/$TEST_ARCH/yt-dlp"
+set +e
+upd_fail_out=$(HOME="$sb/emptyhome" PATH="$sb/curlbin:$sb/sysbin" MR_ROBOTO_HOME="$sb" \
+    MOCK_CURL_FAIL=1 MR_ROBOTO_JS_RUNTIME="none" \
+    bash "$ROBOTO" --update 2>&1)
+upd_fail_rc=$?
+set -e
+assert_eq "offline --update exits 1 when yt-dlp download fails" "1" "$upd_fail_rc"
+assert_eq "offline --update does not print false [OK] yt-dlp installed" "0" "$(grep -c '\[OK\] yt-dlp installed' <<< "$upd_fail_out" || true)"
+
+# 37. SIGINT during throttled/stalled download logs warnings and deduplicated progress snapshot
+sb=$(make_sandbox t_sigint_diag)
+ready_file="$sb/ready"
+sig_rc=$(python3 - "$ROBOTO" "$sb" "$ready_file" <<'PYEOF'
+import os, signal, subprocess, sys, time
+
+roboto, sb, ready_file = sys.argv[1:4]
+env = os.environ.copy()
+env["MR_ROBOTO_HOME"] = sb
+env["MOCK_SCENARIO"] = "throttled_sigint"
+env["MOCK_READY_FILE"] = ready_file
+
+def reset_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.setsid()
+
+p = subprocess.Popen(
+    ["bash", roboto, "https://youtu.be/rEQjDu_obOg", "high", f"{sb}/out"],
+    env=env,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    preexec_fn=reset_signals,
+)
+deadline = time.time() + 5
+while time.time() < deadline and not os.path.exists(ready_file):
+    time.sleep(0.05)
+time.sleep(0.1)
+os.killpg(p.pid, signal.SIGINT)
+print(p.wait(timeout=5))
+PYEOF
+)
+assert_eq "throttled SIGINT exits 130" "130" "$sig_rc"
+diag_log=$(cat "$sb/logs"/session_*.log)
+assert_contains "SIGINT logs yt-dlp WARNING line" "[WARN] yt-dlp: WARNING: [youtube] nsig extraction failed" "$diag_log"
+assert_contains "SIGINT preserves earlier ERROR line before >10 status lines" "[WARN] yt-dlp: ERROR: [youtube] item1: Private video." "$diag_log"
+assert_contains "SIGINT logs final progress snapshot" "[WARN] yt-dlp: [download]  38.5% of 100.00MiB" "$diag_log"
+assert_eq "SIGINT deduplicates intermediate progress ticks" "1" "$(grep -c '\[download\] .* of 100.00MiB' <<< "$diag_log" || true)"
+
+# 38. check_resume honors --open and exits cleanly on Q at cookie prompt (ISS-005)
+sb=$(make_sandbox t_resume_open_quit)
+mkdir -p "$sb/state" "$sb/resdir"
+fm_log="$sb/fm.log"
+cat > "$sb/mock_fm" <<'EOF'
+#!/usr/bin/env bash
+printf 'FM:%s\n' "$*" >> "$MOCK_FM_LOG"
+EOF
+chmod +x "$sb/mock_fm"
+python3 - "$sb/state/session.json" "$sb/resdir" <<'PYEOF'
+import json, sys
+from datetime import datetime, timezone
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "url": "https://youtube.com/watch?v=resopen1",
+        "profile": "high",
+        "downloadDir": sys.argv[2],
+        "playlistMode": "no",
+        "status": "in_progress",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "pid": 9999999,
+    }, f)
+PYEOF
+printf 'Y\nQ\n' | MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" \
+    MR_ROBOTO_FILE_MANAGER="$sb/mock_fm" MOCK_FM_LOG="$fm_log" \
+    bash "$ROBOTO" --open >/dev/null
+assert_eq "resumed --open exits 0" "0" "$?"
+sleep 0.2
+assert_contains "resumed --open opens restored directory in file manager" "FM:$sb/resdir" "$(cat "$fm_log")"
+
+python3 - "$sb/state/session.json" "$sb/resdir" <<'PYEOF'
+import json, sys
+from datetime import datetime, timezone
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "url": "https://youtube.com/watch?v=resauth1",
+        "profile": "high",
+        "downloadDir": sys.argv[2],
+        "playlistMode": "no",
+        "status": "in_progress",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "pid": 9999999,
+    }, f)
+PYEOF
+out=$(printf 'Y\nQ\n' | MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="auth_always_fail" \
+    MR_ROBOTO_COOKIE_BROWSER="firefox" bash "$ROBOTO" 2>&1)
+assert_eq "typing Q at cookie prompt during resume exits 0" "0" "$?"
+assert_contains "typing Q at cookie prompt during resume prints Goodbye" "Goodbye." "$out"
+assert_eq "typing Q at cookie prompt during resume does not show main menu" "0" "$(grep -c '\[1\] ultra' <<< "$out" || true)"
 
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"

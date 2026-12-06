@@ -8,7 +8,7 @@ Run the mock test suite (no network needed):
 ./tests/test_roboto.sh
 ```
 
-This checks syntax, URL and profile validation, history titles, playlist flags and archives, partial playlist completion, audio-only profiles, cookie retry limits, active browser profile detection, JS runtime detection, `yt-dlp` error logging, interactive failure handling, resume, locking, and `SIGINT`/`SIGTERM` cleanup.
+This checks syntax, CLI flags (`--help`, `--version`, `--update`, `--open`), URL and profile validation, history titles and paths, playlist flags and archives, partial playlist completion, audio-only profiles, cookie retry limits, active browser profile detection, JS runtime detection and portable Deno bootstrap/fallback, `yt-dlp` error and interrupt context logging, interactive failure and quit/back/EOF handling, resume, locking (including lock FD isolation for detached file managers), file manager / shell location switching, XDG fallback, and `SIGINT`/`SIGTERM` cleanup (including stubborn children).
 
 ## Windows manual checklist
 
@@ -39,8 +39,10 @@ This checks syntax, URL and profile validation, history titles, playlist flags a
 - [ ] Fresh clone with `chmod +x roboto.sh` launches cleanly
 - [ ] `yt-dlp` and FFmpeg download into `bin/<arch>/` when missing
 - [ ] Public video URL downloads in interactive mode and writes the video title to `state/download_history.json`
-- [ ] Direct mode works: `./roboto.sh "<url>" high`
-- [ ] A second concurrent `./roboto.sh` run is blocked by `state/roboto.lock`
+- [ ] `./roboto.sh --help`, `./roboto.sh --version`, and `./roboto.sh --update` run cleanly and exit `0`
+- [ ] Direct mode works: `./roboto.sh "<url>" high` (and `--open` opens the saved location)
+- [ ] Post-download `[O]`/`[L]` and menu `[8]` open the file manager or switch into a terminal shell at the saved location
+- [ ] A second concurrent `./roboto.sh` run is blocked by `state/roboto.lock` (while a launched file manager does not keep the lock held)
 - [ ] `Ctrl+C` keeps resume state and removes temporary `cache/ytdlp_out.*` files
 - [ ] Resume restores the saved output directory and playlist mode
 - [ ] Failed downloads write `yt-dlp` errors to `logs/`
