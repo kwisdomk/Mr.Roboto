@@ -242,6 +242,26 @@ case "${MOCK_SCENARIO:-single_ok}" in
         echo '[Merger] Merging formats into "/tmp/My Private Video - Video Unavailable.mp4"'
         exit 0
         ;;
+    reddit_auth_then_ok)
+        if [[ "$*" == *"--cookies-from-browser"* ]]; then
+            echo '[Merger] Merging formats into "/tmp/Reddit Clip.mp4"'
+            exit 0
+        fi
+        echo 'ERROR: [Reddit] r123: Account authentication is required. Use --cookies-from-browser or --cookies for the authentication.'
+        exit 1
+        ;;
+    drm_error)
+        echo 'ERROR: [DRM] The requested site is known to use DRM protection. It will NOT be supported.'
+        exit 1
+        ;;
+    format_unavailable)
+        echo 'ERROR: [generic] clip1: Requested format is not available. Use --list-formats for a list of available formats'
+        exit 1
+        ;;
+    no_audio_track)
+        echo 'ERROR: Postprocessing: WARNING: unable to obtain file audio codec with ffprobe'
+        exit 1
+        ;;
 esac
 EOF
     chmod +x "$dir/bin/$TEST_ARCH/yt-dlp"
@@ -1220,6 +1240,247 @@ assert_eq "FIFO failure does not invoke yt-dlp" "0" "$([[ -f "$args_log" ]] && e
 assert_eq "FIFO failure does not write download_history.json" "0" "$([[ -f "$sb/state/download_history.json" ]] && echo 1 || echo 0)"
 assert_eq "FIFO failure cleans up cache/ytdlp_pipe.*" "0" "$(find "$sb/cache" -name 'ytdlp_pipe.*' | wc -l)"
 assert_eq "FIFO failure cleans up cache/ytdlp_out.*" "0" "$(find "$sb/cache" -name 'ytdlp_out.*' | wc -l)"
+
+# 42. Profile format selectors and MP4 codec sort flags (ISS-014, ISS-015, ISS-018)
+sb=$(make_sandbox t_profile_formats)
+args_log="$sb/args.log"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/v1" ultra "$sb/out" >/dev/null
+ultra_args=$(cat "$args_log")
+assert_contains "ultra caps muxed fallback at 2160p" "--format bestvideo[height<=2160]+bestaudio/best[height<=2160]/best" "$ultra_args"
+assert_eq "ultra does not force -S codec sort" "0" "$(grep -c -- ' -S ' <<< "$ultra_args" || true)"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/v2" high "$sb/out" >/dev/null
+high_args=$(cat "$args_log")
+assert_contains "high caps muxed fallback at 1080p" "--format bestvideo[height<=1080]+bestaudio/best[height<=1080]/best" "$high_args"
+assert_contains "high prefers H.264 + AAC at target resolution" "-S res,vcodec:h264,acodec:aac" "$high_args"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/v3" mobile "$sb/out" >/dev/null
+mobile_args=$(cat "$args_log")
+assert_contains "mobile caps muxed fallback at 720p" "--format bestvideo[height<=720]+bestaudio/best[height<=720]/best" "$mobile_args"
+assert_contains "mobile prioritizes H.264 + AAC compatibility" "-S vcodec:h264,acodec:aac" "$mobile_args"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="audio_mp3_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/a1" audio-flac "$sb/out" >/dev/null
+assert_contains "audio-flac includes /best fallback for muxed-only sites" "--format bestaudio/best" "$(cat "$args_log")"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="audio_opus_noconv" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/a2" audio-opus "$sb/out" >/dev/null
+assert_contains "audio-opus includes /best fallback for muxed-only sites" "--format bestaudio[ext=webm]/bestaudio/best" "$(cat "$args_log")"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="audio_mp3_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://example.com/a3" audio-mp3 "$sb/out" >/dev/null
+assert_contains "audio-mp3 includes /best fallback for muxed-only sites" "--format bestaudio/best" "$(cat "$args_log")"
+
+# 43. Reddit "Account authentication is required" triggers cookie fallback (ISS-016)
+sb=$(make_sandbox t_reddit_auth)
+args_log="$sb/args.log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="reddit_auth_then_ok" MOCK_ARGS_LOG="$args_log" \
+    MR_ROBOTO_COOKIES="yes" MR_ROBOTO_COOKIE_BROWSER="firefox" \
+    bash "$ROBOTO" "https://www.reddit.com/r/test/comments/r123/clip/" mobile "$sb/out" >/dev/null
+assert_eq "Reddit auth error recovers on attempt 2 with cookies" "2" "$(wc -l < "$args_log")"
+assert_contains "Reddit auth retry passes firefox cookies" "--cookies-from-browser firefox" "$(tail -n 1 "$args_log")"
+
+: > "$args_log"
+set +e
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="reddit_auth_then_ok" MOCK_ARGS_LOG="$args_log" \
+    MR_ROBOTO_COOKIES="no" MR_ROBOTO_COOKIE_BROWSER="firefox" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://www.reddit.com/r/test/comments/r123/clip/" mobile "$sb/out" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "Reddit auth error with cookies disabled exits 1" "1" "$rc"
+assert_eq "Reddit auth error with cookies disabled stops on attempt 1" "1" "$(wc -l < "$args_log")"
+
+# 44. DRM and Requested-format-not-available errors stop on attempt 1 without retries (ISS-017)
+sb=$(make_sandbox t_nonretry_drm_fmt)
+args_log="$sb/args.log"
+set +e
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="drm_error" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://open.spotify.com/track/abc" audio-mp3 "$sb/out" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "DRM error exits 1" "1" "$rc"
+assert_eq "DRM error stops on attempt 1" "1" "$(wc -l < "$args_log")"
+assert_eq "DRM error clears session.json" "0" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
+: > "$args_log"
+set +e
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="format_unavailable" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://example.com/clip.mp4" audio-mp3 "$sb/out" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "format unavailable error exits 1" "1" "$rc"
+assert_eq "format unavailable error stops on attempt 1" "1" "$(wc -l < "$args_log")"
+assert_eq "format unavailable clears session.json" "0" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
+: > "$args_log"
+set +e
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="no_audio_track" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://example.com/silent.mp4" audio-mp3 "$sb/out" >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "silent-video audio extraction error exits 1" "1" "$rc"
+assert_eq "silent-video audio extraction error stops on attempt 1" "1" "$(wc -l < "$args_log")"
+
+# 45. Termux detection blocks Linux binary auto-downloads and --update
+sb=$(make_sandbox t_termux_guards)
+min_path="$sb/minpath"
+mkdir -p "$min_path"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$min_path/$cmd"
+done
+# Remove sandbox bin binaries so Termux must resolve from PATH
+rm -f "$sb/bin/$TEST_ARCH/yt-dlp" "$sb/bin/$TEST_ARCH/ffmpeg" "$sb/bin/$TEST_ARCH/deno"
+
+set +e
+out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+    bash "$ROBOTO" "https://example.com/termux1" high "$sb/out" 2>&1)
+rc=$?
+set -e
+assert_eq "Termux missing deps exits 1" "1" "$rc"
+assert_contains "Termux missing deps prints pkg install hint" "pkg install yt-dlp ffmpeg" "$out"
+assert_eq "Termux missing deps does not download yt-dlp" "0" "$([[ -e "$sb/bin/$TEST_ARCH/yt-dlp" ]] && echo 1 || echo 0)"
+assert_eq "Termux missing deps does not download ffmpeg" "0" "$([[ -e "$sb/bin/$TEST_ARCH/ffmpeg" ]] && echo 1 || echo 0)"
+
+# Put native mock yt-dlp and ffmpeg in PATH (no JS runtime), plus a poison binary in bin/
+sb_src=$(make_sandbox t_termux_src)
+cp "$sb_src/bin/$TEST_ARCH/yt-dlp" "$min_path/yt-dlp"
+cp "$sb_src/bin/$TEST_ARCH/ffmpeg" "$min_path/ffmpeg"
+printf '#!/usr/bin/env bash\nexit 99\n' > "$sb/bin/$TEST_ARCH/yt-dlp"
+chmod +x "$sb/bin/$TEST_ARCH/yt-dlp"
+
+set +e
+out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+    bash "$ROBOTO" --update 2>&1)
+rc=$?
+set -e
+assert_eq "Termux --update exits 0" "0" "$rc"
+assert_contains "Termux --update recommends pkg upgrade" "pkg upgrade" "$out"
+assert_eq "Termux --update does not download deno" "0" "$([[ -e "$sb/bin/$TEST_ARCH/deno" ]] && echo 1 || echo 0)"
+
+set +e
+out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+    bash "$ROBOTO" "https://example.com/termux2" high "$sb/out" 2>&1)
+rc=$?
+set -e
+assert_eq "Termux uses PATH yt-dlp instead of bin/ and succeeds" "0" "$rc"
+assert_contains "Termux missing JS runtime prints pkg install nodejs hint" "pkg install nodejs" "$out"
+assert_eq "Termux missing JS runtime does not download deno" "0" "$([[ -e "$sb/bin/$TEST_ARCH/deno" ]] && echo 1 || echo 0)"
+
+# 46. Termux default Android storage paths (headless and interactive create/fallback)
+sb=$(make_sandbox t_termux_paths)
+t_path="$sb/tpath"
+mkdir -p "$t_path"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$t_path/$cmd"
+done
+cp "$sb/bin/$TEST_ARCH/yt-dlp" "$t_path/yt-dlp"
+cp "$sb/bin/$TEST_ARCH/ffmpeg" "$t_path/ffmpeg"
+cp "$sb/bin/$TEST_ARCH/deno" "$t_path/deno"
+
+# 46a: No ~/storage/downloads -> falls back to $SCRIPT_DIR/downloads
+t_home_none="$sb/home_none"
+mkdir -p "$t_home_none"
+args_log="$sb/args_none.log"
+MR_ROBOTO_HOME="$sb" HOME="$t_home_none" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_none" high >/dev/null
+assert_contains "Termux without storage setup falls back to local downloads" "--output $sb/downloads/" "$(cat "$args_log")"
+
+# 46b: ~/storage/movies and ~/storage/music exist -> auto-selected by profile
+t_home_media="$sb/home_media"
+mkdir -p "$t_home_media/storage/downloads" "$t_home_media/storage/movies" "$t_home_media/storage/music"
+args_log="$sb/args_media.log"
+MR_ROBOTO_HOME="$sb" HOME="$t_home_media" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_vid" high >/dev/null
+assert_contains "Termux video uses existing ~/storage/movies" "--output $t_home_media/storage/movies/" "$(cat "$args_log")"
+
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" HOME="$t_home_media" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+    MOCK_SCENARIO="audio_mp3_ok" MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_aud" audio-mp3 >/dev/null
+assert_contains "Termux audio uses existing ~/storage/music" "--output $t_home_media/storage/music/" "$(cat "$args_log")"
+
+# 46c: ~/storage/downloads + ~/storage/shared exist, but no Movies/Videos folder
+t_home_ask="$sb/home_ask"
+mkdir -p "$t_home_ask/storage/downloads" "$t_home_ask/storage/shared"
+args_log="$sb/args_ask.log"
+
+# Headless falls back to ~/storage/downloads without prompting
+MR_ROBOTO_HOME="$sb" HOME="$t_home_ask" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_hl" high >/dev/null
+assert_contains "Termux headless without Videos falls back to ~/storage/downloads" "--output $t_home_ask/storage/downloads/" "$(cat "$args_log")"
+
+# Interactive decline ('n') -> defaults to ~/storage/downloads, does not create Videos
+: > "$args_log"
+printf '2\nhttps://example.com/t_int_n\nn\n\nn\nq\n' \
+    | MR_ROBOTO_HOME="$sb" HOME="$t_home_ask" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+        MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" >/dev/null
+assert_contains "Termux interactive decline defaults to ~/storage/downloads" "--output $t_home_ask/storage/downloads/" "$(cat "$args_log")"
+assert_eq "Termux interactive decline does not create shared/Videos" "0" "$([[ -d "$t_home_ask/storage/shared/Videos" ]] && echo 1 || echo 0)"
+
+# Interactive accept ('y') -> creates ~/storage/shared/Videos and saves there
+: > "$args_log"
+printf '2\nhttps://example.com/t_int_y\ny\n\nn\nq\n' \
+    | MR_ROBOTO_HOME="$sb" HOME="$t_home_ask" TERMUX_VERSION="0.118.0" PATH="$t_path" \
+        MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" >/dev/null
+assert_contains "Termux interactive accept uses ~/storage/shared/Videos" "--output $t_home_ask/storage/shared/Videos/" "$(cat "$args_log")"
+assert_eq "Termux interactive accept creates shared/Videos" "1" "$([[ -d "$t_home_ask/storage/shared/Videos" ]] && echo 1 || echo 0)"
+
+# 47. Termux edge cases: --update without ffmpeg, --update + URL JS runtime, unwritable Movies fallback
+sb=$(make_sandbox t_termux_edges)
+e_path="$sb/epath"
+mkdir -p "$e_path"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$e_path/$cmd"
+done
+rm -f "$sb/bin/$TEST_ARCH/yt-dlp" "$sb/bin/$TEST_ARCH/ffmpeg" "$sb/bin/$TEST_ARCH/deno"
+
+# 47a: Standalone --update on Termux succeeds even without ffmpeg/yt-dlp installed
+set +e
+out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+    bash "$ROBOTO" --update 2>&1)
+rc=$?
+set -e
+assert_eq "Termux standalone --update succeeds without ffmpeg" "0" "$rc"
+assert_contains "Termux standalone --update without ffmpeg prints pkg upgrade" "pkg upgrade" "$out"
+
+# 47b: --update combined with URL on Termux still detects JS runtime
+sb_src=$(make_sandbox t_termux_edges_src)
+cp "$sb_src/bin/$TEST_ARCH/yt-dlp" "$e_path/yt-dlp"
+cp "$sb_src/bin/$TEST_ARCH/ffmpeg" "$e_path/ffmpeg"
+cp "$sb_src/bin/$TEST_ARCH/deno" "$e_path/deno"
+args_log="$sb/args_upd_url.log"
+MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" --update "https://example.com/t_upd_url" high "$sb/out" >/dev/null
+assert_contains "Termux --update with URL still detects JS runtime" "--js-runtimes deno:$e_path/deno" "$(cat "$args_log")"
+
+# 47c: Existing but unwritable ~/storage/movies falls back to writable ~/storage/downloads
+t_home_ro="$sb/home_ro"
+mkdir -p "$t_home_ro/storage/movies" "$t_home_ro/storage/downloads"
+chmod 555 "$t_home_ro/storage/movies"
+args_log="$sb/args_ro.log"
+MR_ROBOTO_HOME="$sb" HOME="$t_home_ro" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_ro1" high >/dev/null
+assert_contains "Termux unwritable movies falls back to writable downloads" "--output $t_home_ro/storage/downloads/" "$(cat "$args_log")"
+
+# 47d: Both movies and downloads unwritable -> falls back to $SCRIPT_DIR/downloads
+chmod 555 "$t_home_ro/storage/downloads"
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" HOME="$t_home_ro" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+    MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" "https://example.com/t_ro2" high >/dev/null
+assert_contains "Termux unwritable downloads falls back to local downloads" "--output $sb/downloads/" "$(cat "$args_log")"
+chmod 755 "$t_home_ro/storage/movies" "$t_home_ro/storage/downloads"
 
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"

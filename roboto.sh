@@ -6,9 +6,22 @@ set -euo pipefail
 VERSION="2.1.0-beta.1"
 SCRIPT_DIR="${MR_ROBOTO_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
+IS_TERMUX=false
+if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == */com.termux/* ]]; then
+    IS_TERMUX=true
+fi
+
 case "$(uname -m)" in
     x86_64)        ARCH="x64";   YTDLP_SUFFIX="linux";         FFMPEG_SUFFIX="linux64";   DENO_SUFFIX="x86_64-unknown-linux-gnu"  ;;
     aarch64|arm64) ARCH="arm64"; YTDLP_SUFFIX="linux_aarch64"; FFMPEG_SUFFIX="linuxarm64"; DENO_SUFFIX="aarch64-unknown-linux-gnu" ;;
+    armv7l|arm*)
+        if $IS_TERMUX; then
+            ARCH="arm"; YTDLP_SUFFIX=""; FFMPEG_SUFFIX=""; DENO_SUFFIX=""
+        else
+            printf '%s\n' "[ERROR] Unsupported CPU architecture: $(uname -m) (supported: x86_64, aarch64)." >&2
+            exit 1
+        fi
+        ;;
     *)
         printf '%s\n' "[ERROR] Unsupported CPU architecture: $(uname -m) (supported: x86_64, aarch64)." >&2
         exit 1
@@ -236,7 +249,11 @@ init_env() {
     find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_out.*' -o -name 'yt-dlp.tmp.*' -o -name 'deno.zip.*' -o -name 'ffmpeg.tar.xz.*' \) -mmin +60 -delete 2>/dev/null || true
     find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_pipe.*' -o -name 'ffmpeg_extract.*' \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
     init_logging
-    log INFO "Environment ready. Arch: $ARCH"
+    if $IS_TERMUX; then
+        log INFO "Environment ready. Arch: $ARCH (Termux)"
+    else
+        log INFO "Environment ready. Arch: $ARCH"
+    fi
 }
 
 # =============================================================================
@@ -244,6 +261,13 @@ init_env() {
 # =============================================================================
 
 find_binary() {
+    if $IS_TERMUX; then
+        if command -v "$1" &>/dev/null; then
+            command -v "$1"
+            return 0
+        fi
+        return 1
+    fi
     if [[ -x "$BIN_DIR/$1" ]]; then
         printf '%s' "$BIN_DIR/$1"
     elif command -v "$1" &>/dev/null; then
@@ -266,6 +290,11 @@ _download_file() {
 }
 
 install_ytdlp() {
+    if $IS_TERMUX; then
+        log ERROR "Refusing to download Linux yt-dlp binary on Termux."
+        printf '%s\n' "${R}[ERROR] Bundled Linux yt-dlp binaries are incompatible with Termux. Install via: pkg install yt-dlp${N}" >&2
+        return 1
+    fi
     printf '  %s\n' "${Y}Downloading yt-dlp...${N}"
     log INFO "Downloading yt-dlp: $YTDLP_URL"
     local tmp="$CACHE_DIR/yt-dlp.tmp.$$"
@@ -289,6 +318,11 @@ install_ytdlp() {
 }
 
 install_ffmpeg() {
+    if $IS_TERMUX; then
+        log ERROR "Refusing to download Linux FFmpeg binary on Termux."
+        printf '%s\n' "${R}[ERROR] Bundled Linux FFmpeg binaries are incompatible with Termux. Install via: pkg install ffmpeg${N}" >&2
+        return 1
+    fi
     printf '  %s\n' "${Y}Downloading FFmpeg (large file, please wait)...${N}"
     log INFO "Downloading FFmpeg: $FFMPEG_URL"
     local archive="$CACHE_DIR/ffmpeg.tar.xz.$$"
@@ -350,6 +384,10 @@ install_ffmpeg() {
 }
 
 install_deno() {
+    if $IS_TERMUX; then
+        log WARN "Skipping Linux Deno binary download on Termux."
+        return 1
+    fi
     printf '  %s\n' "${Y}Downloading Deno JS runtime...${N}"
     log INFO "Downloading Deno: $DENO_URL"
     local archive="$CACHE_DIR/deno.zip.$$"
@@ -421,7 +459,7 @@ detect_js_runtime() {
     fi
 
     local bin=""
-    if [[ -x "$BIN_DIR/deno" ]]; then
+    if ! $IS_TERMUX && [[ -x "$BIN_DIR/deno" ]]; then
         printf 'deno:%s' "$BIN_DIR/deno"; return 0
     elif bin=$(command -v deno 2>/dev/null); then
         printf 'deno:%s' "$bin"; return 0
@@ -445,28 +483,60 @@ check_deps() {
 
     if ! command -v python3 &>/dev/null; then
         log ERROR "python3 not found."
-        printf '%s\n' "${R}[ERROR] python3 is required. Install python3 (e.g. 'sudo pacman -S python' or 'sudo apt install python3') and retry.${N}" >&2
+        if $IS_TERMUX; then
+            printf '%s\n' "${R}[ERROR] python3 is required. Install it in Termux: pkg install python${N}" >&2
+        else
+            printf '%s\n' "${R}[ERROR] python3 is required. Install python3 (e.g. 'sudo pacman -S python' or 'sudo apt install python3') and retry.${N}" >&2
+        fi
         exit 1
     fi
 
     local ytdlp_bin ffmpeg_bin
-    if ! $UPDATE_TOOLS; then
+    if $IS_TERMUX; then
+        if $UPDATE_TOOLS && ! $HEADLESS_MODE; then
+            printf '  %s\n' "${G}[OK] Dependencies ready${N}"
+            log INFO "Standalone --update on Termux; skipping binary checks."
+            return 0
+        fi
+        local -a missing_pkgs=()
         ytdlp_bin=$(find_binary yt-dlp || true)
         if [[ -z "$ytdlp_bin" ]]; then
-            install_ytdlp
+            missing_pkgs+=(yt-dlp)
         else
             log INFO "yt-dlp: $ytdlp_bin"
         fi
-    fi
-
-    ffmpeg_bin=$(find_binary ffmpeg || true)
-    if [[ -z "$ffmpeg_bin" ]]; then
-        install_ffmpeg
+        ffmpeg_bin=$(find_binary ffmpeg || true)
+        if [[ -z "$ffmpeg_bin" ]]; then
+            missing_pkgs+=(ffmpeg)
+        else
+            log INFO "ffmpeg: $ffmpeg_bin"
+        fi
+        if (( ${#missing_pkgs[@]} > 0 )); then
+            log ERROR "Missing required Termux packages: ${missing_pkgs[*]}"
+            printf '%s\n' "${R}[ERROR] Missing required packages on Termux: ${missing_pkgs[*]}${N}" >&2
+            printf '%s\n' "${D}Bundled Linux binaries are incompatible with Android/Termux.${N}" >&2
+            printf '%s\n' "${C}Install native packages: pkg install ${missing_pkgs[*]}${N}" >&2
+            exit 1
+        fi
     else
-        log INFO "ffmpeg: $ffmpeg_bin"
+        if ! $UPDATE_TOOLS; then
+            ytdlp_bin=$(find_binary yt-dlp || true)
+            if [[ -z "$ytdlp_bin" ]]; then
+                install_ytdlp
+            else
+                log INFO "yt-dlp: $ytdlp_bin"
+            fi
+        fi
+
+        ffmpeg_bin=$(find_binary ffmpeg || true)
+        if [[ -z "$ffmpeg_bin" ]]; then
+            install_ffmpeg
+        else
+            log INFO "ffmpeg: $ffmpeg_bin"
+        fi
     fi
 
-    if $UPDATE_TOOLS; then
+    if $UPDATE_TOOLS && ! $IS_TERMUX; then
         printf '  %s\n' "${G}[OK] Dependencies ready${N}"
         log INFO "Core dependencies ready; deferring yt-dlp/JS runtime to update_tools."
         return 0
@@ -477,7 +547,7 @@ check_deps() {
         log INFO "JS runtime disabled via MR_ROBOTO_JS_RUNTIME=none."
     else
         JS_RUNTIME_SPEC=$(detect_js_runtime || true)
-        if [[ -z "$JS_RUNTIME_SPEC" ]]; then
+        if [[ -z "$JS_RUNTIME_SPEC" ]] && ! $IS_TERMUX; then
             if install_deno; then
                 JS_RUNTIME_SPEC=$(detect_js_runtime || true)
             fi
@@ -488,7 +558,11 @@ check_deps() {
             log WARN "No JS runtime (deno/node/bun/qjs) found. Some YouTube formats may be missing."
             printf '\n  %s\n' "${Y}[WARN] No JS runtime (deno/node/bun) detected.${N}"
             printf '  %s\n'   "${D}Some YouTube formats may be missing without it.${N}"
-            printf '  %s\n\n' "${C}Install: sudo pacman -S deno  (or: curl -fsSL https://deno.land/install.sh | sh)${N}"
+            if $IS_TERMUX; then
+                printf '  %s\n\n' "${C}Install: pkg install nodejs  (or: pkg install deno)${N}"
+            else
+                printf '  %s\n\n' "${C}Install: sudo pacman -S deno  (or: curl -fsSL https://deno.land/install.sh | sh)${N}"
+            fi
         fi
     fi
 
@@ -497,6 +571,12 @@ check_deps() {
 }
 
 update_tools() {
+    if $IS_TERMUX; then
+        log INFO "Skipping bundled tool updates on Termux."
+        printf '\n  %s\n' "${Y}[INFO] Bundled Linux tool downloads are disabled on Termux.${N}"
+        printf '  %s\n'   "${C}Update native packages with: pkg upgrade${N}"
+        return 0
+    fi
     printf '\n  %s\n' "${C}Updating bundled tools...${N}"
     log INFO "Updating bundled tools..."
     local rc=0 yt_rc=0 old_ver="none" new_ver="?"
@@ -643,7 +723,11 @@ show_banner() {
     printf '\n'
     printf '%s\n' "${Y}  System info${N}"
     printf '%s\n' "${D}  ---------------------------------------------------------${N}"
-    printf '  %-10s: %s\n' "Arch"       "$ARCH"
+    if $IS_TERMUX; then
+        printf '  %-10s: %s\n' "Arch"       "$ARCH (Termux)"
+    else
+        printf '  %-10s: %s\n' "Arch"       "$ARCH"
+    fi
     printf '  %-10s: %s\n' "yt-dlp"     "$ytver"
     printf '  %-10s: %s\n' "FFmpeg"     "$ffver"
     printf '  %-10s: %s\n' "JS runtime" "$js_label"
@@ -937,15 +1021,86 @@ _xdg_media_dir() {
     fi
 }
 
+_termux_existing_media_dir() {
+    local kind="$1"
+    if [[ "$kind" == "Music" ]]; then
+        if [[ -d "$HOME/storage/music" && -w "$HOME/storage/music" ]]; then
+            printf '%s' "$HOME/storage/music"
+            return 0
+        elif [[ -d "$HOME/storage/shared/Music" && -w "$HOME/storage/shared/Music" ]]; then
+            printf '%s' "$HOME/storage/shared/Music"
+            return 0
+        fi
+    else
+        if [[ -d "$HOME/storage/movies" && -w "$HOME/storage/movies" ]]; then
+            printf '%s' "$HOME/storage/movies"
+            return 0
+        elif [[ -d "$HOME/storage/shared/Videos" && -w "$HOME/storage/shared/Videos" ]]; then
+            printf '%s' "$HOME/storage/shared/Videos"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 select_download_location() {
     local profile="$1" custom_dir="${2:-}" label default_dir
 
     if [[ "$profile" == audio-* ]]; then
         label="Music"
-        default_dir=$(_xdg_media_dir MUSIC Music)
     else
         label="Videos"
-        default_dir=$(_xdg_media_dir VIDEOS Videos)
+    fi
+
+    if $IS_TERMUX; then
+        local termux_dl="$HOME/storage/downloads"
+        local existing_dir=""
+        existing_dir=$(_termux_existing_media_dir "$label" || true)
+
+        if [[ -n "$existing_dir" ]]; then
+            default_dir="$existing_dir"
+        elif [[ -d "$termux_dl" && -w "$termux_dl" ]]; then
+            local create_candidate=""
+            if [[ -d "$HOME/storage/shared" && -w "$HOME/storage/shared" ]]; then
+                create_candidate="$HOME/storage/shared/$label"
+            fi
+
+            if ! $HEADLESS_MODE && [[ -n "$create_candidate" ]]; then
+                printf '\n'
+                printf '  %s\n' "${Y}No ${label} folder found in Android storage.${N}"
+                local mk_choice=""
+                if ! read -r -p "  Create ${create_candidate}? [y/N] (Enter for Downloads): " mk_choice; then
+                    printf '\n'
+                    return 3
+                fi
+                mk_choice=$(_trim "$mk_choice")
+                case "${mk_choice^^}" in
+                    Y|YES)
+                        default_dir="$create_candidate"
+                        ;;
+                    *)
+                        label="Downloads"
+                        default_dir="$termux_dl"
+                        ;;
+                esac
+            else
+                label="Downloads"
+                default_dir="$termux_dl"
+            fi
+        else
+            label="Local downloads"
+            default_dir="$SCRIPT_DIR/downloads"
+            log WARN "Termux shared storage not configured ($termux_dl missing); falling back to $default_dir"
+            if ! $HEADLESS_MODE; then
+                printf '\n  %s\n' "${Y}[TIP] Run 'termux-setup-storage' to save directly to Android storage.${N}"
+            fi
+        fi
+    else
+        if [[ "$profile" == audio-* ]]; then
+            default_dir=$(_xdg_media_dir MUSIC Music)
+        else
+            default_dir=$(_xdg_media_dir VIDEOS Videos)
+        fi
     fi
 
     if $HEADLESS_MODE; then
@@ -975,8 +1130,8 @@ select_download_location() {
         fi
     fi
 
-    if ! mkdir -p "$default_dir" 2>/dev/null; then
-        log WARN "Could not create '$default_dir'; falling back to $SCRIPT_DIR/downloads"
+    if ! mkdir -p "$default_dir" 2>/dev/null || [[ ! -w "$default_dir" ]]; then
+        log WARN "Directory '$default_dir' is not writable; falling back to $SCRIPT_DIR/downloads"
         default_dir="$SCRIPT_DIR/downloads"
         mkdir -p "$default_dir"
     fi
@@ -1202,10 +1357,18 @@ open_location_menu() {
     fi
 
     local vdir mdir
-    vdir=$(_xdg_media_dir VIDEOS Videos)
-    mdir=$(_xdg_media_dir MUSIC Music)
-    [[ -d "$vdir" ]] && _add_loc "Videos" "$vdir"
-    [[ -d "$mdir" ]] && _add_loc "Music" "$mdir"
+    if $IS_TERMUX; then
+        vdir=$(_termux_existing_media_dir Videos || true)
+        mdir=$(_termux_existing_media_dir Music || true)
+        [[ -n "$vdir" && -d "$vdir" ]] && _add_loc "Videos" "$vdir"
+        [[ -n "$mdir" && -d "$mdir" ]] && _add_loc "Music" "$mdir"
+        [[ -d "$HOME/storage/downloads" ]] && _add_loc "Downloads" "$HOME/storage/downloads"
+    else
+        vdir=$(_xdg_media_dir VIDEOS Videos)
+        mdir=$(_xdg_media_dir MUSIC Music)
+        [[ -d "$vdir" ]] && _add_loc "Videos" "$vdir"
+        [[ -d "$mdir" ]] && _add_loc "Music" "$mdir"
+    fi
     [[ -d "$SCRIPT_DIR/downloads" ]] && _add_loc "Local downloads" "$SCRIPT_DIR/downloads"
 
     printf '\n%s\n\n' "${C}=== Open download location ===${N}"
@@ -1560,12 +1723,16 @@ interrupted = 1 if any(
 ) else 0
 non_retryable = 1 if re.search(
     r"unsupported url|incomplete .*id|looks truncated|no video formats found|"
-    r"video unavailable|this video has been removed|does not exist",
+    r"video unavailable|this video has been removed|does not exist|"
+    r"requested format is not available|drm protect(?:ed|ion)|"
+    r"unable to obtain file audio codec",
     error_text, re.I
 ) else 0
 auth_failure = 1 if re.search(
-    r"sign in to confirm|confirm you.?re not a bot|requires authentication|private video|age[- ]restricted|"
-    r"http error 401|http error 403|login required",
+    r"sign in to confirm|confirm you.?re not a bot|requires authentication|"
+    r"authentication is required|use --cookies(?:-from-browser)?.*authentication|"
+    r"private video|age[- ]restricted|"
+    r"http error 401|http error 403|login(?: is)? required|sign in required",
     error_text, re.I
 ) else 0
 
@@ -1695,14 +1862,14 @@ start_download() {
     fi
     ffmpeg_dir=$(dirname "$ffmpeg")
 
-    local fmt container="" audio_only=false audio_fmt="" audio_q=""
+    local fmt container="" format_sort="" audio_only=false audio_fmt="" audio_q=""
     case "$profile" in
-        ultra)      fmt="bestvideo[height<=2160]+bestaudio/best"; container="mkv" ;;
-        high)       fmt="bestvideo[height<=1080]+bestaudio/best"; container="mp4" ;;
-        mobile)     fmt="bestvideo[height<=720]+bestaudio/best";  container="mp4" ;;
-        audio-flac) fmt="bestaudio";                     audio_only=true; audio_fmt="flac"; audio_q="0"    ;;
-        audio-opus) fmt="bestaudio[ext=webm]/bestaudio"; audio_only=true; audio_fmt="opus"; audio_q="0"    ;;
-        audio-mp3)  fmt="bestaudio";                     audio_only=true; audio_fmt="mp3";  audio_q="320K" ;;
+        ultra)      fmt="bestvideo[height<=2160]+bestaudio/best[height<=2160]/best"; container="mkv" ;;
+        high)       fmt="bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"; container="mp4"; format_sort="res,vcodec:h264,acodec:aac" ;;
+        mobile)     fmt="bestvideo[height<=720]+bestaudio/best[height<=720]/best";   container="mp4"; format_sort="vcodec:h264,acodec:aac"     ;;
+        audio-flac) fmt="bestaudio/best";                     audio_only=true; audio_fmt="flac"; audio_q="0"    ;;
+        audio-opus) fmt="bestaudio[ext=webm]/bestaudio/best"; audio_only=true; audio_fmt="opus"; audio_q="0"    ;;
+        audio-mp3)  fmt="bestaudio/best";                     audio_only=true; audio_fmt="mp3";  audio_q="320K" ;;
     esac
 
     # Determine playlist mode. Pure /playlist?list= URLs cannot be downloaded as a single video.
@@ -1786,6 +1953,9 @@ start_download() {
         log INFO "Audio-only mode: $audio_fmt @ $audio_q"
     else
         core+=(--merge-output-format "$container")
+        if [[ -n "$format_sort" ]]; then
+            core+=(-S "$format_sort")
+        fi
     fi
 
     local cookie_browser=""

@@ -1,4 +1,4 @@
-# Issue Log
+-# Issue Log
 
 Track bugs, review findings, and reliability issues discovered in Mr. Roboto along with their severities.
 
@@ -13,7 +13,7 @@ Track bugs, review findings, and reliability issues discovered in Mr. Roboto alo
 
 | ID | Date | Severity | Area | Issue | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| - | - | - | - | No open issues. | - |
+| ISS-023 | 2026-12-18 | Low | `roboto.sh` (`open_in_file_manager`) | `--open` lacks native Android file-manager integration on Termux (relies on TUI file managers or `MR_ROBOTO_FILE_MANAGER`). | Open |
 
 ## Resolved
 
@@ -32,3 +32,7 @@ Track bugs, review findings, and reliability issues discovered in Mr. Roboto alo
 | ISS-011 | 2026-12-06 | High | `roboto.sh` (`install_ytdlp`, `install_deno`, `install_ffmpeg`) | A failed binary replacement could report `[OK]` and make `--update` exit 0 while leaving temporary files behind. | Checked `chmod`/`mv` (and `cp` in `install_ffmpeg`) explicitly under `||`/`if`, cleaned up temp files and archives on failure, returned `1`, and printed clear warnings in `update_tools`. Verified in `tests/test_roboto.sh` (test #39). |
 | ISS-012 | 2026-12-06 | Medium | `roboto.sh` (`select_download_location`, `open_location_menu`, `check_resume`) | Menu `[8]` resolved a relative history path against the current working directory and could open a different directory on a later run. | Canonicalized `DOWNLOAD_DIR` to an absolute path in `select_download_location` and rejected non-absolute paths in `open_location_menu` and `check_resume`. Verified in `tests/test_roboto.sh` (test #40). |
 | ISS-013 | 2026-12-06 | Medium | `roboto.sh` (`start_download`) | FIFO creation failure did not stop the runner, allowing a run to report completion without captured output. | Checked `mktemp`, `mkfifo`/`os.mkfifo`, and `[[ -p "$pipe_file" ]]` explicitly before launching `tee` or `yt-dlp`, cleaning up temp artifacts and returning `1` on failure. Verified in `tests/test_roboto.sh` (test #41). |
+| ISS-019 | 2026-12-18 | High | `roboto.sh` (`_termux_existing_media_dir`, `select_download_location`) | Storage detection checked directory existence (`-d`) without write permissions (`-w`), allowing existing unwritable directories to pass `mkdir -p`. | Added `-w` write-permission checks to Termux storage candidates and to `select_download_location` fallback (`! mkdir -p ... || [[ ! -w ... ]]`). Verified in `tests/test_roboto.sh` (test #47). |
+| ISS-020 | 2026-12-18 | Medium | `roboto.sh` (`check_deps`) | Standalone `--update` on Termux failed unnecessarily when `ffmpeg` was not installed. | Skipped `yt-dlp`/`ffmpeg` checks in `check_deps` for standalone `--update` on Termux (`$UPDATE_TOOLS && ! $HEADLESS_MODE`). Verified in `tests/test_roboto.sh` (test #47). |
+| ISS-021 | 2026-12-18 | Medium | `roboto.sh` (`check_deps`) | Combining `--update` with a download URL on Termux returned early before JS runtime detection and skipped the `yt-dlp` check. | Checked both `yt-dlp` and `ffmpeg` on Termux downloads (including `--update <url>`) and let Termux fall through to `detect_js_runtime`. Verified in `tests/test_roboto.sh` (test #47). |
+| ISS-022 | 2026-12-18 | Low | `tests/test_roboto.sh` | Test #42 referenced undefined mock scenario `audio_opus_ok` instead of `audio_opus_noconv`. | Updated test #42 to use `audio_opus_noconv`. Verified in `tests/test_roboto.sh` (197 passed). |
