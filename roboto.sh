@@ -870,9 +870,9 @@ Options:
   --              End option parsing (treat remaining args as positional)
 
 Profiles:
-  ultra           Up to 4K (2160p) video, MKV container
-  high            Up to 1080p video, MP4 container (default)
-  mobile          Up to 720p video, MP4 container
+  ultra           Up to 4K (2160p) video, MKV when merged
+  high            Up to 1080p video, MP4 when merged (default)
+  mobile          Up to 720p video, MP4 when merged
   audio-flac      Audio extracted and converted to FLAC
   audio-opus      Native Opus audio stream (smallest)
   audio-mp3       Audio extracted to 320 kbps MP3
@@ -887,7 +887,8 @@ Interactive controls:
 
 Environment variables:
   MR_ROBOTO_PLAYLIST=yes         Download full playlist on watch?v=&list= in direct mode
-  MR_ROBOTO_COOKIES=yes          Allow browser cookie retry on auth failure in direct mode
+  MR_ROBOTO_COOKIE_FILE=PATH     Use a private Netscape cookie file (Linux/Termux)
+  MR_ROBOTO_COOKIES=yes          Allow desktop browser cookie retry on sign-in errors in direct mode
   MR_ROBOTO_COOKIE_BROWSER=SPEC  Override cookie browser (e.g. firefox, brave:/path, none)
   MR_ROBOTO_BRAVE_PROFILE=PATH   Override auto-detected Brave profile path
   MR_ROBOTO_JS_RUNTIME=SPEC      Override yt-dlp JS runtime (e.g. deno:/path, node:/path, none)
@@ -1000,7 +1001,7 @@ is_pure_playlist_url() {
 save_state() {
     local url="$1" profile="$2" dir="$3" playlist_mode="${4:-}" ts
     ts=$(date '+%Y-%m-%dT%H:%M:%S%z')
-    python3 - "$url" "$profile" "$dir" "$playlist_mode" "$ts" "$$" "$STATE_FILE" <<'PYEOF'
+    python3 - "$url" "$profile" "$dir" "$playlist_mode" "$ts" "$$" "$STATE_FILE" <<'PYEOF' || return 1
 import json, os, sys
 
 url, profile, dir_, pl_mode, ts, pid, path = sys.argv[1:8]
@@ -1708,6 +1709,10 @@ post_download_actions() {
 # =============================================================================
 
 get_cookie_browser() {
+    if $IS_TERMUX; then
+        return 1
+    fi
+
     if [[ -n "${MR_ROBOTO_COOKIE_BROWSER:-}" ]]; then
         [[ "$MR_ROBOTO_COOKIE_BROWSER" == "none" ]] && return 1
         printf '%s' "$MR_ROBOTO_COOKIE_BROWSER"
@@ -1717,10 +1722,6 @@ get_cookie_browser() {
     if [[ -n "${MR_ROBOTO_BRAVE_PROFILE:-}" ]]; then
         printf '%s' "brave:${MR_ROBOTO_BRAVE_PROFILE}"
         return 0
-    fi
-
-    if $IS_TERMUX; then
-        return 1
     fi
 
     local spec
@@ -1801,9 +1802,54 @@ PYEOF
     printf '%s' "$spec"
 }
 
-# Parses yt-dlp output once and prints 13 tab-separated summary fields:
+# yt-dlp writes its cookie jar on exit. Give it a private copy in the attempt's
+# temporary directory so it cannot overwrite the user's file.
+prepare_cookie_file() {
+    python3 - "$1" "$2" <<'PYEOF' 2>/dev/null
+import os, re, stat, sys
+
+source, destination = sys.argv[1:3]
+try:
+    with open(source, encoding="utf-8", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as f:
+        info = os.fstat(f.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or not info.st_mode & stat.S_IRUSR or info.st_mode & 0o077):
+            sys.exit(1)
+        contents = f.read()
+    header, _, records = contents.partition("\n")
+    if header not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
+        sys.exit(1)
+    for line in records.split("\n"):
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7:
+            sys.exit(1)
+        domain, subdomains, path, secure, expires, _, _ = fields
+        if (not domain or subdomains != ("TRUE" if domain.startswith(".") else "FALSE")
+                or not path.startswith("/") or secure not in ("TRUE", "FALSE")
+                or (expires and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires))
+                or any(ord(char) < 32 for field in fields for char in field)):
+            sys.exit(1)
+except (OSError, UnicodeError):
+    sys.exit(1)
+
+try:
+    with open(destination, "x", encoding="utf-8",
+              opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+        if os.fstat(f.fileno()).st_mode & 0o077:
+            sys.exit(2)
+        f.write(contents)
+except OSError:
+    sys.exit(2)
+PYEOF
+}
+
+# Parses yt-dlp output once and prints 10 tab-separated summary fields:
 #   newly_completed \t already_downloaded \t archive_skips \t unavailable_errors \t other_errors \t
-#   zero_items \t interrupted \t non_retryable \t auth_failure \t http_403 \t bot_check \t title \t last_file
+#   zero_items \t interrupted \t failure \t title \t last_file
 inspect_ytdlp_output() {
     local out_file="$1" fallback_url="$2" audio_only_flag="${3:-0}"
     python3 - "$out_file" "$fallback_url" "$audio_only_flag" <<'PYEOF'
@@ -1817,7 +1863,7 @@ try:
     with open(out_file, "r", encoding="utf-8", errors="replace") as f:
         raw = f.read()
 except OSError:
-    print(f"0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{fallback_url}\t-")
+    print(f"0\t0\t0\t0\t0\t0\t0\tunknown\t{fallback_url}\t-")
     sys.exit(0)
 
 raw = ANSI_RE.sub("", raw)
@@ -1833,7 +1879,25 @@ def clean_title(path_str):
     stem = FMT_ID_RE.sub("", stem)
     return stem or fallback_url
 
-BOT_CHECK_RE = re.compile(r"sign in to confirm|confirm you.?re not a bot", re.I)
+JS_CHALLENGE = (r"\b(?:n|sig|signature|javascript|js) challenge (?:solving )?failed|"
+                r"\b(?:nsig|signature) (?:extraction|solving) failed|no supported javascript runtime")
+FORMAT_ERROR = r"no video formats found|requested format is not available"
+FAILURE_PATTERNS = {
+    "bot": r"confirm (?:that )?you(?:['’]re| are) not a bot|bot verification|\bcaptcha\b",
+    "auth": (r"sign in to confirm (?:your )?age|sign in to (?:view|watch)|must (?:sign|log) in|"
+             r"requires? authentication|authentication (?:is )?required|private video|age[- ]restricted|"
+             r"http(?: error)? 401\b|\blogin[_ ](?:is )?required\b|sign[- ]in (?:is )?required"),
+    "rate-limit": r"http(?: error)? 429\b|too many requests|rate limit(?:ed|ing)?\b",
+    "network": (r"http(?: error)? (?:408|50[0234])\b|timed? out|\btimeout\b|"
+                r"connection (?:reset|refused|aborted|closed)|remote end closed connection|"
+                r"temporary failure in name resolution|name or service not known|network is unreachable"),
+    "js-challenge": JS_CHALLENGE,
+    "http-403": r"http(?: error)? 403\b",
+    "permanent": (r"unsupported url|incomplete .*id|looks truncated|video unavailable|"
+                  r"this video has been removed|does not exist|drm protect(?:ed|ion)|"
+                  rf"unable to obtain file audio codec|{FORMAT_ERROR}"),
+}
+FAILURE_PATTERNS = {kind: re.compile(pattern, re.I) for kind, pattern in FAILURE_PATTERNS.items()}
 UNAVAIL_ITEM_RE = re.compile(
     r"video unavailable|this video has been removed|has been removed|does not exist|"
     r"private video|members-only|join this channel|not available in your country|"
@@ -1847,24 +1911,27 @@ last_file = None
 newly_completed = set()
 already_downloaded = set()
 archive_skips = 0
-error_lines = []
+failures = set()
+js_warning = False
+format_error = False
 unavailable_errors = 0
 other_errors = 0
-bot_check = 0
 pending_single = None
 
 for ln in lines:
     if ln.startswith("ERROR:"):
         pending_single = None
-        error_lines.append(ln)
-        if BOT_CHECK_RE.search(ln):
-            bot_check = 1
-            other_errors += 1
-        elif UNAVAIL_ITEM_RE.search(ln):
+        failure = next((kind for kind, pattern in FAILURE_PATTERNS.items() if pattern.search(ln)), "unknown")
+        failures.add(failure)
+        format_error = format_error or bool(re.search(FORMAT_ERROR, ln, re.I))
+        if failure in ("permanent", "unknown") and UNAVAIL_ITEM_RE.search(ln):
             unavailable_errors += 1
         else:
             other_errors += 1
         continue
+
+    if ln.startswith("WARNING:") and re.search(JS_CHALLENGE, ln, re.I):
+        js_warning = True
 
     m = re.search(r"\[download\]\s+Downloading playlist:\s+(.+)$", ln)
     if m:
@@ -1933,28 +2000,13 @@ for ln in lines:
         pending_single = None
 
 already_only = already_downloaded - newly_completed
-error_text = "\n".join(error_lines) if error_lines else text
 zero_items = 1 if "Downloading 0 items" in text else 0
 interrupted = 1 if any(
     re.search(r"^(?:ERROR:\s*)?interrupted by user\b", ln, re.I) for ln in lines
 ) else 0
-non_retryable = 1 if re.search(
-    r"unsupported url|incomplete .*id|looks truncated|no video formats found|"
-    r"video unavailable|this video has been removed|does not exist|"
-    r"requested format is not available|drm protect(?:ed|ion)|"
-    r"unable to obtain file audio codec",
-    error_text, re.I
-) else 0
-auth_failure = 1 if re.search(
-    r"sign in to confirm|confirm you.?re not a bot|requires authentication|"
-    r"authentication is required|use --cookies(?:-from-browser)?.*authentication|"
-    r"private video|age[- ]restricted|"
-    r"http error 401|login(?: is)? required|sign in required",
-    error_text, re.I
-) else 0
-http_403 = 1 if (
-    auth_failure == 0 and re.search(r"http error 403", error_text, re.I)
-) else 0
+if js_warning and (format_error or not failures):
+    failures.add("js-challenge")
+failure = next((kind for kind in FAILURE_PATTERNS if kind in failures), "unknown")
 
 title = f"Playlist: {playlist_title}" if playlist_title else (single_title or fallback_url)
 title = title.replace("\t", " ").replace("\n", " ") or fallback_url
@@ -1962,8 +2014,7 @@ file_out = (last_file or "-").replace("\t", " ").replace("\n", " ") or "-"
 
 print(
     f"{len(newly_completed)}\t{len(already_only)}\t{archive_skips}\t{unavailable_errors}\t"
-    f"{other_errors}\t{zero_items}\t{interrupted}\t{non_retryable}\t{auth_failure}\t"
-    f"{http_403}\t{bot_check}\t{title}\t{file_out}"
+    f"{other_errors}\t{zero_items}\t{interrupted}\t{failure}\t{title}\t{file_out}"
 )
 PYEOF
 }
@@ -2085,8 +2136,8 @@ if host in ("v.redd.it", "i.redd.it") and segs:
 
 # Direct media / manifest URLs often yield generic titles (e.g. HLSPlaylist, DASH_720, index).
 MEDIA_EXTS = {
-    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".ts",
-    ".m3u8", ".mpd", ".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav", ".aac",
+    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".ts", ".ogv",
+    ".m3u8", ".mpd", ".mp3", ".m4a", ".opus", ".ogg", ".oga", ".flac", ".wav", ".aac",
 }
 ext = os.path.splitext(path.lower())[1]
 if ext in MEDIA_EXTS:
@@ -2180,10 +2231,6 @@ start_download() {
         pl_state="yes"
     fi
 
-    log INFO "Download started - URL: $url  Profile: $profile  Playlist: $pl_state"
-    save_state "$url" "$profile" "$dir" "$pl_state"
-    IN_DOWNLOAD=true
-
     local output_tmpl
     output_tmpl=$(_output_template "$dir" "$url")
 
@@ -2223,10 +2270,10 @@ start_download() {
         fi
     fi
 
-    local cookie_browser=""
-    local cookie_browser_checked=false
+    local cookie_file="${MR_ROBOTO_COOKIE_FILE:-}" cookie_browser=""
+    local use_browser_cookies=false
 
-    local attempt=1 max=3 success=false use_cookies=false
+    local attempt=1 max=3 success=false result=1
     local out_file=""
     if ! out_file=$(mktemp "${CACHE_DIR}/ytdlp_out.XXXXXX"); then
         log ERROR "Failed to create temporary output file in $CACHE_DIR."
@@ -2237,19 +2284,6 @@ start_download() {
     CURRENT_OUT_FILE="$out_file"
 
     while [[ $attempt -le $max ]] && ! $success; do
-        printf '\n  %s\n' "${G}- Downloading (attempt ${attempt}/${max})...${N}"
-        printf '    %-12s: %s\n' "Profile" "$profile"
-        printf '    %-12s: %s\n\n' "Output" "$dir"
-
-        local -a run_args=("${core[@]}")
-        if $use_cookies && [[ -n "$cookie_browser" ]]; then
-            run_args+=(--cookies-from-browser "$cookie_browser")
-            log INFO "Using browser cookies: $cookie_browser"
-        else
-            run_args+=(--no-cookies)
-        fi
-        run_args+=(-- "$url")
-
         local pipe_dir="" pipe_file="" fifo_created=false
         if ! pipe_dir=$(mktemp -d "${CACHE_DIR}/ytdlp_pipe.XXXXXX"); then
             log ERROR "Failed to create temporary pipe directory in $CACHE_DIR."
@@ -2259,6 +2293,30 @@ start_download() {
             return 1
         fi
         CURRENT_PIPE_DIR="$pipe_dir"
+
+        local -a run_args=("${core[@]}")
+        if [[ -n "$cookie_file" ]]; then
+            local cookie_rc=0
+            prepare_cookie_file "$cookie_file" "$pipe_dir/cookies.txt" || cookie_rc=$?
+            if (( cookie_rc != 0 )); then
+                if (( cookie_rc == 1 )); then
+                    printf '%s\n' "${R}[ERROR] MR_ROBOTO_COOKIE_FILE must point to a readable Netscape cookie file you own with owner-only permissions (chmod 600).${N}" >&2
+                else
+                    printf '%s\n' "${R}[ERROR] Could not prepare a private cookie copy. Use a private Linux or Termux directory for MR_ROBOTO_HOME.${N}" >&2
+                fi
+                log ERROR "Could not prepare MR_ROBOTO_COOKIE_FILE."
+                rm -rf "$pipe_dir"; CURRENT_PIPE_DIR=""
+                break
+            fi
+            # Skip user yt-dlp config options that could dump traffic or write credentials.
+            run_args+=(--ignore-config --cookies "$pipe_dir/cookies.txt" --no-cookies-from-browser)
+        elif $use_browser_cookies; then
+            run_args+=(--no-cookies --cookies-from-browser "$cookie_browser")
+        else
+            run_args+=(--no-cookies --no-cookies-from-browser)
+        fi
+        run_args+=(-- "$url")
+
         pipe_file="$pipe_dir/fifo"
         if command -v mkfifo &>/dev/null; then
             if mkfifo -m 600 "$pipe_file"; then
@@ -2277,6 +2335,20 @@ start_download() {
             rm -f "$out_file"; CURRENT_OUT_FILE=""
             return 1
         fi
+
+        if (( attempt == 1 )); then
+            log INFO "Download started - URL: $url  Profile: $profile  Playlist: $pl_state"
+            if ! save_state "$url" "$profile" "$dir" "$pl_state"; then
+                log ERROR "Could not save download state."
+                printf '%s\n' "${R}[ERROR] Could not save download state. Check permissions on the state directory.${N}" >&2
+                rm -rf "$pipe_dir"; CURRENT_PIPE_DIR=""
+                break
+            fi
+            IN_DOWNLOAD=true
+        fi
+        printf '\n  %s\n' "${G}- Downloading (attempt ${attempt}/${max})...${N}"
+        printf '    %-12s: %s\n' "Profile" "$profile"
+        printf '    %-12s: %s\n\n' "Output" "$dir"
 
         : > "$out_file"
         tee "$out_file" < "$pipe_file" 9>&- &
@@ -2307,9 +2379,9 @@ start_download() {
         fi
 
         local newly_completed already_downloaded archive_skips unavailable_errors other_errors
-        local zero_items interrupted non_retryable auth_failure http_403 bot_check title last_file
+        local zero_items interrupted failure title last_file
         IFS=$'\t' read -r newly_completed already_downloaded archive_skips unavailable_errors other_errors \
-            zero_items interrupted non_retryable auth_failure http_403 bot_check title last_file \
+            zero_items interrupted failure title last_file \
             < <(inspect_ytdlp_output "$out_file" "$url" "$audio_only_flag")
         [[ "$last_file" == "-" ]] && last_file=""
         local total_completed=$((newly_completed + already_downloaded + archive_skips))
@@ -2352,7 +2424,7 @@ start_download() {
             IN_DOWNLOAD=false
             rm -f "$out_file"; CURRENT_OUT_FILE=""
             return 130
-        elif $is_playlist && [[ "$total_completed" -gt 0 && "$other_errors" -eq 0 && "$bot_check" -eq 0 && "$unavailable_errors" -gt 0 ]]; then
+        elif $is_playlist && [[ "$total_completed" -gt 0 && "$other_errors" -eq 0 && "$unavailable_errors" -gt 0 ]]; then
             log_ytdlp_errors "$out_file"
             log WARN "Playlist finished with unavailable items (${newly_completed} downloaded, ${archive_skips} archived, ${unavailable_errors} unavailable)."
             local summary="${newly_completed} downloaded"
@@ -2366,7 +2438,7 @@ start_download() {
             clear_state
             IN_DOWNLOAD=false
             success=true
-        elif [[ "$non_retryable" -eq 1 && "$auth_failure" -eq 0 && "$total_completed" -eq 0 ]]; then
+        elif [[ "$failure" == permanent && "$total_completed" -eq 0 ]]; then
             log_ytdlp_errors "$out_file"
             log ERROR "Non-retryable failure for $url"
             printf '\n  %s\n' "${R}Download failed - URL is invalid, unsupported, or unavailable.${N}"
@@ -2379,79 +2451,57 @@ start_download() {
             log WARN "yt-dlp exited with code $exit_code (attempt ${attempt}/${max})."
             log_ytdlp_errors "$out_file"
 
-            if [[ "$auth_failure" -eq 1 ]]; then
-                if ! $cookie_browser_checked; then
-                    cookie_browser=$(get_cookie_browser) || true
-                    cookie_browser_checked=true
+            if [[ "$failure" == bot ]]; then
+                printf '\n  %s\n' "${R}Download stopped - the site requested bot verification.${N}"
+                printf '  %s\n'   "${D}Check the URL on the site and try again later.${N}"
+                break
+            elif [[ "$failure" == rate-limit ]]; then
+                printf '\n  %s\n' "${R}Download stopped - request rate limited. Wait before resuming.${N}"
+                break
+            elif [[ "$failure" == js-challenge ]]; then
+                printf '\n  %s\n' "${R}Download failed - JavaScript challenge could not be solved.${N}"
+                if $IS_TERMUX; then
+                    printf '  %s\n' "${D}Check Node.js and update yt-dlp with './roboto.sh --update'.${N}"
+                else
+                    printf '  %s\n' "${D}Run './roboto.sh --update' and check your JavaScript runtime.${N}"
                 fi
-                if $use_cookies; then
-                    printf '\n  %s\n' "${R}Download failed even with browser cookies.${N}"
-                    printf '  %s\n'   "${D}Make sure you are signed in to the site in $cookie_browser.${N}"
-                    log ERROR "Auth failure persisted with cookies ($cookie_browser)."
-                    clear_state
-                    IN_DOWNLOAD=false
-                    rm -f "$out_file"; CURRENT_OUT_FILE=""
-                    return 1
-                elif [[ -z "$cookie_browser" ]]; then
-                    if $IS_TERMUX; then
-                        printf '\n  %s\n' "${R}Download failed - site requested sign-in or bot verification.${N}"
-                        printf '  %s\n'   "${D}Desktop browser cookie extraction is not available on Android/Termux.${N}"
-                        printf '  %s\n'   "${D}If intermittent, wait and retry, or try a direct media URL where supported.${N}"
-                        log ERROR "Auth failure on Termux; browser cookie fallback unavailable."
-                    else
-                        printf '\n  %s\n' "${R}Download failed (sign-in required). No supported browser found for cookies.${N}"
-                        printf '  %s\n'   "${Y}Install Firefox or Brave/Chrome and sign in to enable cookie fallback.${N}"
-                        log ERROR "Auth failure; no browser available for cookie fallback."
-                    fi
-                    clear_state
-                    IN_DOWNLOAD=false
-                    rm -f "$out_file"; CURRENT_OUT_FILE=""
-                    return 1
+                break
+            elif [[ "$failure" == auth ]]; then
+                printf '\n  %s\n' "${Y}Download failed - sign-in required.${N}"
+                if [[ -n "$cookie_file" ]]; then
+                    printf '  %s\n' "${D}Check that the cookie file represents a current session with access to the media.${N}"
+                    break
+                elif $use_browser_cookies; then
+                    printf '  %s\n' "${D}Check that the selected browser is signed in and has access to the media.${N}"
+                    break
+                elif $IS_TERMUX; then
+                    printf '  %s\n' "${D}For media you can access, set MR_ROBOTO_COOKIE_FILE to a private cookie file. See HELP.md.${N}"
+                    break
+                elif ! cookie_browser=$(get_cookie_browser); then
+                    printf '  %s\n' "${D}Use MR_ROBOTO_COOKIE_FILE or select a signed-in desktop browser with MR_ROBOTO_COOKIE_BROWSER. See HELP.md.${N}"
+                    break
                 elif $HEADLESS_MODE; then
-                    if [[ "${MR_ROBOTO_COOKIES:-}" == "yes" ]]; then
-                        use_cookies=true
-                        [[ $attempt -eq $max ]] && max=$((max + 1))
-                        log INFO "Headless cookie fallback enabled (MR_ROBOTO_COOKIES=yes): $cookie_browser"
-                    else
-                        printf '\n  %s\n' "${R}Sign-in required. Headless mode skips cookie retry unless MR_ROBOTO_COOKIES=yes.${N}"
-                        log ERROR "Auth failure in headless mode; cookie fallback disabled."
-                        clear_state
-                        IN_DOWNLOAD=false
-                        rm -f "$out_file"; CURRENT_OUT_FILE=""
-                        return 1
+                    if [[ "${MR_ROBOTO_COOKIES:-}" != "yes" ]]; then
+                        printf '  %s\n' "${D}Set MR_ROBOTO_COOKIES=yes to allow a browser cookie retry in direct mode.${N}"
+                        break
                     fi
                 else
-                    printf '\n  %s\n' "${Y}Download failed. Sign-in required.${N}"
                     local try_auth
                     if ! read -r -p "  Retry with $cookie_browser cookies? [Y/N]: " try_auth; then
                         printf '\n'
-                        clear_state
-                        IN_DOWNLOAD=false
-                        rm -f "$out_file"; CURRENT_OUT_FILE=""
-                        return 3
+                        result=3
+                        break
                     fi
                     try_auth=$(_trim "$try_auth")
                     case "${try_auth^^}" in
-                        Y|YES)
-                            use_cookies=true
-                            [[ $attempt -eq $max ]] && max=$((max + 1))
-                            log INFO "Cookie fallback enabled: $cookie_browser"
-                            ;;
-                        Q|QUIT|EXIT)
-                            clear_state
-                            IN_DOWNLOAD=false
-                            rm -f "$out_file"; CURRENT_OUT_FILE=""
-                            return 3
-                            ;;
-                        *)
-                            printf '  %s\n' "${R}Download failed. Check logs/ for details.${N}"
-                            clear_state
-                            IN_DOWNLOAD=false
-                            rm -f "$out_file"; CURRENT_OUT_FILE=""
-                            return 1
-                            ;;
+                        Y|YES) ;;
+                        Q|QUIT|EXIT) result=3; break ;;
+                        *) break ;;
                     esac
                 fi
+                use_browser_cookies=true
+                [[ $attempt -eq $max ]] && max=$((max + 1))
+                log INFO "Desktop browser cookie retry enabled."
             elif [[ $attempt -lt $max ]]; then
                 local retry_delay="${MR_ROBOTO_RETRY_DELAY:-5}"
                 [[ "$retry_delay" =~ ^[0-9]+$ ]] || retry_delay=5
@@ -2466,33 +2516,37 @@ start_download() {
                     YTDLP_PID=""
                 fi
             else
-                if [[ "$http_403" -eq 1 ]]; then
-                    printf '\n  %s\n' "${R}Download failed after $max attempts (HTTP 403 Forbidden).${N}"
-                    printf '  %s\n'   "${D}The site or CDN rejected the request. Try './roboto.sh --update' or verify your JS runtime/URL.${N}"
-                    printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
-                    log ERROR "Download failed after $max attempts (HTTP 403 Forbidden); state preserved for resume."
-                else
-                    printf '\n  %s\n' "${R}Download failed after $max attempts.${N}"
-                    printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
-                    log ERROR "Download failed after $max attempts; state preserved for resume."
-                fi
-                IN_DOWNLOAD=false
-                rm -f "$out_file"; CURRENT_OUT_FILE=""
-                return 1
+                case "$failure" in
+                    http-403)
+                        printf '\n  %s\n' "${R}Download failed after $max attempts (HTTP 403 Forbidden).${N}"
+                        printf '  %s\n' "${D}The server refused the request. Check that the URL is still accessible.${N}"
+                        ;;
+                    network)
+                        printf '\n  %s\n' "${R}Download failed after $max attempts (temporary network or server error).${N}"
+                        printf '  %s\n' "${D}Check your connection and try again later.${N}"
+                        ;;
+                    *)
+                        printf '\n  %s\n' "${R}Download failed after $max attempts.${N}"
+                        ;;
+                esac
+                break
             fi
         fi
 
         attempt=$((attempt + 1))
     done
 
-    IN_DOWNLOAD=false
     rm -f "$out_file"
     CURRENT_OUT_FILE=""
     if $success; then
         return 0
     fi
-    log ERROR "Download ended without success for: $url"
-    return 1
+    if $IN_DOWNLOAD; then
+        IN_DOWNLOAD=false
+        printf '  %s\n' "${D}State preserved - run again to resume. Check logs/ for details.${N}"
+        log ERROR "Download stopped (${failure:-unknown}); state preserved for resume."
+    fi
+    return "$result"
 }
 
 # =============================================================================

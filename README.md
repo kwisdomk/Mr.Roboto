@@ -15,9 +15,9 @@ For troubleshooting, profiles, and bug reports, see [HELP.md](HELP.md).
 - Downloads `yt-dlp` and FFmpeg automatically on desktop Linux/Windows if missing (plus Deno on desktop Linux when no JS runtime is installed); on Android/Termux uses native `pkg` packages (`python`, `ffmpeg`, `nodejs`) and a dedicated Python virtual environment for `yt-dlp` + `yt-dlp-ejs`.
 - Interactive terminal menu and direct CLI mode (`--help`, `--version`, `--update`, `--open` on Linux/Termux).
 - Post-download and menu option on Linux/Termux to open saved downloads in your file manager or switch directly to the download location in a terminal shell.
-- Video (`ultra`, `high`, `mobile`) and audio (`audio-flac`, `audio-opus`, `audio-mp3`) profiles.
+- Video (`ultra`, `high`, `mobile` — target MKV/MP4 when merging separate streams; already-muxed single streams keep their native container) and audio (`audio-flac`, `audio-opus`, `audio-mp3`) profiles.
 - Resume support for interrupted downloads, plus per-playlist archives on Linux/Termux.
-- Browser cookie fallback when a site requires sign-in on desktop (Edge on Windows; Firefox/Chrome/Chromium/Brave/Vivaldi/Opera on Linux; unavailable on Android/Termux).
+- Anonymous downloads by default on Linux and Termux, with an optional [private cookie file](HELP.md#using-a-cookie-file-on-linux-or-termux). Desktop browser fallback is available on Windows (Edge) and Linux (Firefox, Chrome, Chromium, Brave, Vivaldi, or Opera).
 - Lockfile on Linux/Termux so two runs do not write to the same downloads or state at once.
 
 ## Directory structure
@@ -63,7 +63,7 @@ Direct (headless) mode:
 ./roboto.sh --help
 ```
 
-Headless mode defaults to `high` and your XDG `Videos` (or `Music` for audio profiles) folder if omitted. Pass `--open` (`-o`) to open the save location in your file manager after completion. See [HELP.md](HELP.md#linux-environment-variables) for optional flags (`MR_ROBOTO_PLAYLIST`, `MR_ROBOTO_COOKIES`, `MR_ROBOTO_COOKIE_BROWSER`, `MR_ROBOTO_FILE_MANAGER`).
+Headless mode defaults to `high` and your XDG `Videos` (or `Music` for audio profiles) folder if omitted. Pass `--open` (`-o`) to open the save location in your file manager after completion. See [HELP.md](HELP.md#linux-and-termux-environment-variables) for optional settings, including `MR_ROBOTO_COOKIE_FILE` and desktop browser cookie fallback.
 
 ### Android / Termux (beta)
 
@@ -99,6 +99,6 @@ python3 -m venv ~/.venvs/roboto
 
 **Android storage & platform differences:**
 - Video profiles default to writable `~/storage/movies` (or `~/storage/shared/Videos`); audio profiles default to `~/storage/music` (or `~/storage/shared/Music`). If missing, interactive mode asks whether to create the folder or default to `~/storage/downloads` (headless defaults to `~/storage/downloads`; unwritable/unconfigured storage falls back to `downloads/`).
-- Desktop browser cookie extraction is not available on Android/Termux.
+- For media that requires sign-in, Termux supports an optional `MR_ROBOTO_COOKIE_FILE` kept in private Termux storage. Intermittent YouTube verification can still stop a download.
 - `--open` relies on a TUI file manager (e.g. `yazi`, `ranger`, `lf`, `mc`) or `MR_ROBOTO_FILE_MANAGER`.
-- See [HELP.md](HELP.md#android--termux) for optional `curl_cffi` impersonation setup, Reddit direct media support vs. post extraction limits, and intermittent upstream authentication errors.
+- See [HELP.md](HELP.md#android--termux) for optional `curl_cffi` setup and Reddit post extraction limitations.

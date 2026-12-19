@@ -4,6 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROBOTO="$REPO_ROOT/roboto.sh"
+unset MR_ROBOTO_COOKIE_FILE
 
 PASS=0
 FAIL=0
@@ -186,15 +187,16 @@ case "${MOCK_SCENARIO:-single_ok}" in
         echo '[Merger] Merging formats into "/tmp/Item Two.mp4"'
         exit 0
         ;;
-    playlist_bot_then_ok)
+    playlist_bot_check)
         echo '[download] Downloading playlist: Bot List'
-        if [[ "$*" == *"--cookies-from-browser"* ]]; then
-            echo '[download] item1: has already been recorded in the archive'
-            echo '[Merger] Merging formats into "/tmp/Item Two.mp4"'
-            exit 0
-        fi
+        args=("$@")
+        for (( i=0; i<${#args[@]}; i++ )); do
+            if [[ "${args[i]}" == --download-archive ]]; then
+                printf 'youtube item1\n' >> "${args[i+1]}"
+            fi
+        done
         echo '[Merger] Merging formats into "/tmp/Item One.mp4"'
-        echo "ERROR: [youtube] x2: Sign in to confirm you're not a bot."
+        echo "ERROR: [youtube] x2: LOGIN_REQUIRED. Sign in to confirm you're not a bot."
         exit 1
         ;;
     ansi_non_retryable)
@@ -215,7 +217,7 @@ case "${MOCK_SCENARIO:-single_ok}" in
             echo 'ERROR: [youtube] t1: Read timed out'
             exit 1
         fi
-        echo "ERROR: [youtube] t1: Sign in to confirm you're not a bot."
+        echo 'ERROR: [youtube] t1: playability status: LOGIN_REQUIRED'
         exit 1
         ;;
     drc_unmerged_fail)
@@ -280,6 +282,30 @@ case "${MOCK_SCENARIO:-single_ok}" in
     bot_auth_error)
         echo "ERROR: [youtube] bot1: Sign in to confirm you're not a bot."
         exit 1
+        ;;
+    diagnostic_error)
+        printf '%s\n' "$MOCK_DIAGNOSTIC"
+        exit 1
+        ;;
+    cookie_file_ok|cookie_file_auth_failure)
+        args=("$@")
+        cookie_path=""
+        for (( i=0; i<${#args[@]}; i++ )); do
+            case "${args[i]}" in
+                --cookies) cookie_path="${args[i+1]}" ;;
+                --cookies-from-browser|--no-cookies) exit 2 ;;
+            esac
+        done
+        [[ "$cookie_path" != "$MR_ROBOTO_COOKIE_FILE" && -r "$cookie_path" ]] || exit 2
+        [[ "$(stat -c %a "$cookie_path")" == 600 ]] || exit 2
+        grep -q 'fixture-cookie-value' "$cookie_path" || exit 2
+        printf 'simulated yt-dlp writeback\n' > "$cookie_path"
+        if [[ "$MOCK_SCENARIO" == cookie_file_auth_failure ]]; then
+            echo 'ERROR: [youtube] abc123: LOGIN_REQUIRED.'
+            exit 1
+        fi
+        echo '[Merger] Merging formats into "/tmp/Authenticated Clip.mp4"'
+        exit 0
         ;;
 esac
 EOF
@@ -379,7 +405,7 @@ rc=$?
 set -e
 assert_eq "persistent cookie auth failure exits 1" "1" "$rc"
 assert_eq "does not retry a 3rd time after cookie auth fails" "2" "$(wc -l < "$args_log")"
-assert_eq "clears session.json after failed cookie auth" "0" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+assert_eq "preserves session.json after failed cookie auth" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
 
 # 9. Non-retryable single-video failure stops on attempt 1 and logs error
 sb=$(make_sandbox t_non_retry)
@@ -560,14 +586,19 @@ MR_ROBOTO_HOME="$sb" MR_ROBOTO_RETRY_DELAY=0 MOCK_COUNTER_FILE="$cnt_file" MOCK_
 assert_eq "playlist retries after transient failure and succeeds on attempt 2" "2" "$(cat "$cnt_file")"
 assert_eq "playlist completes cleanly on retry" "completed" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["status"])' "$sb/state/download_history.json")"
 
-# 19. Playlist hitting bot-check mid-run escalates to browser cookies
+# 19. Playlist bot verification stops without trying browser cookies and can resume
 sb=$(make_sandbox t_pl_bot)
 args_log="$sb/args.log"
-MR_ROBOTO_HOME="$sb" MR_ROBOTO_COOKIES="yes" MR_ROBOTO_COOKIE_BROWSER="brave:/tmp/b" \
-    MOCK_SCENARIO="playlist_bot_then_ok" MOCK_ARGS_LOG="$args_log" \
-    bash "$ROBOTO" "https://youtube.com/playlist?list=PLbot" high "$sb/out" >/dev/null
-assert_eq "playlist bot-check escalates to attempt 2" "2" "$(wc -l < "$args_log")"
-assert_contains "playlist bot-check retry uses cookies" "--cookies-from-browser brave:/tmp/b" "$(tail -n 1 "$args_log")"
+rc=0
+out=$(MR_ROBOTO_HOME="$sb" MR_ROBOTO_COOKIES="yes" MR_ROBOTO_COOKIE_BROWSER="brave:/tmp/b" \
+    MOCK_SCENARIO="playlist_bot_check" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/playlist?list=PLbot" high "$sb/out" 2>&1) || rc=$?
+assert_eq "playlist bot-check exits 1" "1" "$rc"
+assert_eq "playlist bot-check stops after one attempt" "1" "$(wc -l < "$args_log")"
+assert_eq "playlist bot-check does not use browser cookies" "0" "$(grep -c -- '--cookies-from-browser' "$args_log" || true)"
+assert_contains "desktop reports bot verification distinctly" "site requested bot verification" "$out"
+assert_eq "playlist bot-check preserves resume state" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+assert_eq "playlist bot-check preserves archived items" "youtube item1" "$(cat "$sb"/state/archives/*.txt)"
 
 # 20. Normalized playlist archive path stability across &si= and watch?v=&list=
 sb=$(make_sandbox t_archive_norm)
@@ -1768,6 +1799,32 @@ rc=$(PTY_OUT="$sb/pty_consent.out" PTY_INPUT='n\n' \
 assert_eq "Termux interactive consent decline exits 1" "1" "$rc"
 assert_eq "Termux interactive consent decline does not create venv" "0" "$([[ -d "$v_home_empty/new_venv" ]] && echo 1 || echo 0)"
 
+# 49h: Interactive consent accept installs yt-dlp[default] into the dedicated venv and starts menu
+v_home_accept="$sb/vhome_accept"
+mkdir -p "$v_home_accept/accepted_venv/bin"
+cat > "$v_home_accept/accepted_venv/bin/pip" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_ACCEPT_PIP_LOG:-/dev/null}"
+target_dir="$(cd "$(dirname "$0")" && pwd)"
+cat > "$target_dir/yt-dlp" <<'YTEOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then echo "2026.12.12"; exit 0; fi
+exit 0
+YTEOF
+chmod +x "$target_dir/yt-dlp"
+exit 0
+EOF
+chmod +x "$v_home_accept/accepted_venv/bin/pip"
+accept_pip_log="$sb/accept_pip.log"
+rc=$(PTY_OUT="$sb/pty_accept.out" PTY_INPUT='y\nq\n' \
+    MR_ROBOTO_HOME="$sb" HOME="$v_home_accept" MR_ROBOTO_VENV="$v_home_accept/accepted_venv" \
+    TERMUX_VERSION="0.118.0" PATH="$v_path" MOCK_ACCEPT_PIP_LOG="$accept_pip_log" \
+    python3 "$TMP_ROOT/t_termux_tty/pty_run.py" bash "$ROBOTO")
+assert_eq "Termux interactive consent accept exits 0 cleanly" "0" "$rc"
+assert_contains "Termux interactive consent accept installs yt-dlp[default]" "install --upgrade --upgrade-strategy only-if-needed yt-dlp[default]" "$(cat "$accept_pip_log")"
+assert_eq "Termux interactive consent accept creates venv yt-dlp" "1" "$([[ -x "$v_home_accept/accepted_venv/bin/yt-dlp" ]] && echo 1 || echo 0)"
+assert_contains "Termux interactive consent accept reaches Goodbye" "Goodbye." "$(cat "$sb/pty_accept.out")"
+
 # 50. switch_to_location releases lock and closes inherited FD 9 so nested runs work (ISS-025)
 sb=$(make_sandbox t_switch_lock)
 nested_log="$sb/nested.log"
@@ -1841,7 +1898,12 @@ c3=$(sed -n '3p' "$args_log" | grep -oE '\[[0-9a-f]{8}\]' || true)
 assert_eq "generic direct URL gets stable 8-hex ID across repeats" "$c1" "$c3"
 assert_eq "distinct generic direct URLs get distinct IDs" "1" "$([[ -n "$c1" && -n "$c2" && "$c1" != "$c2" ]] && echo 1 || echo 0)"
 
-# 51e: Standard YouTube URL keeps clean %(title)s.%(ext)s template (desktop output preserved)
+# 51e: Direct OGV media URL also receives deterministic 8-hex ID; YouTube URL keeps clean template
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://commons.example.org/files/Trailer.ogv" mobile "$sb/out" >/dev/null
+assert_eq "direct OGV URL gets deterministic 8-hex ID" "1" "$(grep -qE -- "--output $sb/out/%\(title\)s \[[0-9a-f]{8}\]\.%\(ext\)s" "$args_log" && echo 1 || echo 0)"
+
 : > "$args_log"
 MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
     bash "$ROBOTO" "https://youtube.com/watch?v=normal123" high "$sb/out" >/dev/null
@@ -1862,28 +1924,124 @@ assert_eq "generic HTTP 403 exits 1 after retries" "1" "$rc"
 assert_eq "generic HTTP 403 retries all 3 attempts" "3" "$(wc -l < "$args_log")"
 assert_eq "generic HTTP 403 never passes --cookies-from-browser" "0" "$(grep -c -- '--cookies-from-browser' "$args_log" || true)"
 assert_contains "generic HTTP 403 reports HTTP 403 Forbidden" "HTTP 403 Forbidden" "$out"
+assert_eq "generic HTTP 403 does not report sign-in" "0" "$(grep -ci 'sign-in required' <<< "$out" || true)"
 assert_eq "generic HTTP 403 preserves session.json for resume" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
 
-# 52b: Termux explicit auth failure does not recommend installing Firefox/Brave/Chrome
+# 52b: Termux sign-in failure provides the file option and ignores desktop browser settings
 t52_path="$sb/t52path"
 t52_home="$sb/t52home"
 mkdir -p "$t52_path" "$t52_home"
-for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid stat; do
     p=$(command -v "$cmd" 2>/dev/null || true)
     [[ -n "$p" ]] && ln -sf "$p" "$t52_path/$cmd"
 done
 cp "$sb/bin/$TEST_ARCH/yt-dlp" "$t52_path/yt-dlp"
 cp "$sb/bin/$TEST_ARCH/ffmpeg" "$t52_path/ffmpeg"
 cp "$sb/bin/$TEST_ARCH/deno" "$t52_path/deno"
-set +e
+rc=0
+: > "$args_log"
 out=$(MR_ROBOTO_HOME="$sb" HOME="$t52_home" TERMUX_VERSION="0.118.0" PATH="$t52_path" \
-    MOCK_SCENARIO="bot_auth_error" MR_ROBOTO_RETRY_DELAY=0 \
-    bash "$ROBOTO" "https://youtube.com/watch?v=bot1" high "$sb/out" 2>&1)
-rc=$?
-set -e
+    MOCK_SCENARIO="auth_always_fail" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_RETRY_DELAY=0 \
+    MR_ROBOTO_COOKIES=yes MR_ROBOTO_COOKIE_BROWSER=firefox MR_ROBOTO_BRAVE_PROFILE=/unused \
+    bash "$ROBOTO" "https://youtube.com/watch?v=private1" high "$sb/out" 2>&1) || rc=$?
 assert_eq "Termux explicit auth failure exits 1" "1" "$rc"
-assert_contains "Termux auth failure states desktop cookies unavailable" "Desktop browser cookie extraction is not available on Android/Termux" "$out"
-assert_eq "Termux auth failure does not recommend Firefox/Brave/Chrome" "0" "$(grep -c 'Install Firefox or Brave/Chrome' <<< "$out" || true)"
+assert_contains "Termux sign-in failure suggests the cookie file" "set MR_ROBOTO_COOKIE_FILE" "$out"
+assert_eq "Termux sign-in failure gives no desktop browser guidance" "0" "$(grep -Eic 'firefox|brave|chrome|desktop browser' <<< "$out" || true)"
+assert_eq "Termux sign-in failure stops after one anonymous attempt" "1" "$(wc -l < "$args_log")"
+assert_eq "Termux sign-in failure does not use browser cookies" "0" "$(grep -c -- '--cookies-from-browser' "$args_log" || true)"
+
+rc=0
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t52_home" TERMUX_VERSION="0.118.0" PATH="$t52_path" \
+    MOCK_SCENARIO="bot_auth_error" bash "$ROBOTO" "https://youtube.com/watch?v=bot1" high "$sb/out" 2>&1) || rc=$?
+assert_eq "Termux bot verification exits 1" "1" "$rc"
+assert_contains "Termux reports bot verification" "site requested bot verification" "$out"
+assert_eq "Termux bot verification gives no browser or cookie advice" "0" "$(grep -Eic 'firefox|brave|chrome|MR_ROBOTO_COOKIE_FILE' <<< "$out" || true)"
+
+# 53. Classify terminal diagnostics and preserve state according to retry policy
+sb=$(make_sandbox t_failures)
+args_log="$sb/args.log"
+js_warning='WARNING: [youtube] clip: n challenge solving failed: Some formats may be missing.'
+while IFS='|' read -r label attempts message diagnostic; do
+    : > "$args_log"
+    rm -f "$sb/state/session.json"
+    rc=0
+    out=$(MR_ROBOTO_HOME="$sb" MOCK_SCENARIO=diagnostic_error MOCK_ARGS_LOG="$args_log" \
+        MOCK_DIAGNOSTIC="$(printf '%b' "$diagnostic")" MR_ROBOTO_RETRY_DELAY=0 \
+        MR_ROBOTO_COOKIE_BROWSER=firefox \
+        bash "$ROBOTO" "https://youtube.com/watch?v=clip" high "$sb/out" 2>&1) || rc=$?
+    assert_eq "$label exits 1" "1" "$rc"
+    assert_eq "$label attempt count" "$attempts" "$(wc -l < "$args_log")"
+    assert_contains "$label reports the failure" "$message" "$out"
+    assert_eq "$label preserves state" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+done <<EOF
+HTTP 429|1|request rate limited|ERROR: HTTP Error 429: Too Many Requests
+Explicit rate limit|1|request rate limited|ERROR: [youtube] clip: Rate limit exceeded.
+JS warning and format failure|1|JavaScript challenge could not be solved|$js_warning\nERROR: Requested format is not available
+JS extraction error|1|JavaScript challenge could not be solved|ERROR: [youtube] clip: Signature solving failed.
+JS warning with HTTP 403|3|HTTP 403 Forbidden|$js_warning\nERROR: unable to download video data: HTTP Error 403: Forbidden
+Socket timeout|3|temporary network or server error|ERROR: [youtube] clip: Read timed out
+HTTP 503|3|temporary network or server error|ERROR: [youtube] clip: HTTP Error 503: Service Unavailable
+Explicit auth with HTTP 403|1|Set MR_ROBOTO_COOKIES=yes|ERROR: [youtube] clip: HTTP Error 403: LOGIN_REQUIRED
+EOF
+
+rc=0
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t52_home" TERMUX_VERSION="0.118.0" PATH="$t52_path" \
+    MOCK_SCENARIO=diagnostic_error MOCK_DIAGNOSTIC="$js_warning" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=clip" high "$sb/out" 2>&1) || rc=$?
+assert_eq "Termux JS failure exits 1" "1" "$rc"
+assert_contains "Termux JS failure suggests checking Node.js" "Check Node.js" "$out"
+
+# 54. Cookie file is opt-in, private, and kept out of logs and resume state
+sb=$(make_sandbox t_cookie_file)
+args_log="$sb/args.log"
+cookie_file="$sb/private cookies.txt"
+fixture=$'# Netscape HTTP Cookie File\n#HttpOnly_.example.com\tTRUE\t/\tTRUE\t0\tfixture\tfixture-cookie-value'
+(umask 077; printf '%s\n' "$fixture" > "$cookie_file")
+
+MR_ROBOTO_HOME="$sb" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_COOKIES=yes MR_ROBOTO_COOKIE_BROWSER=firefox \
+    bash "$ROBOTO" "https://example.com/clip" high "$sb/out" >/dev/null
+assert_contains "default run disables both cookie sources" "--no-cookies --no-cookies-from-browser" "$(cat "$args_log")"
+
+: > "$args_log"
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t52_home" TERMUX_VERSION="0.118.0" PATH="$t52_path" \
+    MOCK_SCENARIO=cookie_file_ok MOCK_ARGS_LOG="$args_log" MR_ROBOTO_COOKIE_FILE="$cookie_file" \
+    bash "$ROBOTO" "https://example.com/clip" high "$sb/out" 2>&1)
+assert_contains "Termux cookie file works on the first attempt" "Download complete!" "$out"
+assert_eq "Termux cookie file uses one attempt" "1" "$(wc -l < "$args_log")"
+assert_contains "file mode ignores yt-dlp config and disables browser cookies" "--ignore-config --cookies" "$(cat "$args_log")"
+assert_contains "file mode disables browser cookie extraction" "--no-cookies-from-browser" "$(cat "$args_log")"
+assert_eq "cookie file writeback only affects temporary copy" "$fixture" "$(cat "$cookie_file")"
+
+rc=0
+: > "$args_log"
+out=$(MR_ROBOTO_HOME="$sb" MOCK_SCENARIO=cookie_file_auth_failure MOCK_ARGS_LOG="$args_log" \
+    MR_ROBOTO_COOKIE_FILE="$cookie_file" MR_ROBOTO_COOKIES=yes MR_ROBOTO_COOKIE_BROWSER=firefox \
+    bash "$ROBOTO" "https://example.com/private" high "$sb/out" 2>&1) || rc=$?
+assert_eq "cookie file auth rejection exits 1" "1" "$rc"
+assert_eq "cookie file auth rejection does not retry with browser cookies" "1" "$(wc -l < "$args_log")"
+assert_contains "cookie file auth rejection suggests checking access" "current session with access" "$out"
+assert_eq "cookie path and value are absent from terminal output, logs and state" "0" \
+    "$(grep -F -e "$cookie_file" -e 'fixture-cookie-value' "$sb"/logs/session_*.log "$sb/state/session.json" - <<< "$out" | wc -l)"
+assert_eq "temporary cookie copies are removed" "" "$(find "$sb/cache" -name cookies.txt -print)"
+saved_state=$(cat "$sb/state/session.json")
+
+mkfifo "$sb/not-a-file"
+printf '%s\n' "$fixture" 'malformed-sensitive-row' > "$sb/malformed.txt"
+chmod 600 "$sb/malformed.txt"
+cp "$cookie_file" "$sb/unreadable.txt"
+chmod 000 "$sb/unreadable.txt"
+chmod 644 "$cookie_file"
+for invalid_file in "$sb/missing.txt" "$sb/not-a-file" "$sb/malformed.txt" "$sb/unreadable.txt" "$cookie_file"; do
+    rc=0
+    : > "$args_log"
+    out=$(MR_ROBOTO_HOME="$sb" MOCK_ARGS_LOG="$args_log" MR_ROBOTO_COOKIE_FILE="$invalid_file" \
+        bash "$ROBOTO" "https://example.com/clip" high "$sb/out" 2>&1) || rc=$?
+    assert_eq "invalid cookie file (${invalid_file##*/}) exits 1" "1" "$rc"
+    assert_contains "invalid cookie file gives private Netscape file guidance" "readable Netscape cookie file" "$out"
+    assert_eq "invalid cookie file stops before yt-dlp download" "0" "$(wc -l < "$args_log")"
+    assert_eq "invalid cookie file preserves previous resume state" "$saved_state" "$(cat "$sb/state/session.json")"
+done
+assert_eq "malformed cookie row is not exposed" "0" "$(grep -F -e 'malformed-sensitive-row' -e 'fixture-cookie-value' "$sb"/logs/session_*.log - <<< "$out" | wc -l)"
 
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"

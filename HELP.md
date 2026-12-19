@@ -2,12 +2,16 @@
 
 ## Profiles
 
-- `ultra` - up to 4K (2160p) video, MKV container
-- `high` - up to 1080p video, MP4 container (default)
-- `mobile` - up to 720p video, MP4 container
+- `ultra` - up to 4K (2160p) video, MKV container when streams are merged
+- `high` - up to 1080p video, MP4 container when streams are merged (default)
+- `mobile` - up to 720p video, MP4 container when streams are merged
 - `audio-flac` - audio extracted and converted to FLAC
-- `audio-opus` - native Opus audio stream (smallest)
+- `audio-opus` - native Opus audio stream (smallest), or transcoded to Opus
 - `audio-mp3` - audio extracted to 320 kbps MP3
+
+*Note on video containers:* `--merge-output-format` applies only when `yt-dlp` merges separate video and audio streams. Already-muxed single-stream downloads (such as Wikimedia Commons `.ogv` files) retain their native container without lossy re-encoding.
+
+*Note on filenames and duplicates:* Standard site URLs save as `%(title)s.%(ext)s`. Direct media/manifest URLs (`v.redd.it`, `i.redd.it`, `.mp4`, `.m3u8`, `.mpd`, `.ogv`, etc.) append a stable `[<id>]` suffix to prevent collisions across generic basenames (`HLSPlaylist`, `DASH_720`, `index`, `video`). Endpoints that redirect to opaque server filenames (such as UUID CDN URLs) inherit the server's filename because no page metadata is available. Re-running a URL whose output already exists (or whose playlist items are all archived) reports `Already downloaded` rather than `Download complete!`.
 
 ## Save locations
 
@@ -15,17 +19,29 @@
 - Linux: defaults to your XDG `VIDEOS` / `MUSIC` directory (`~/Videos` or `~/Music`); falls back to `downloads/`.
 - Android (Termux): requires `termux-setup-storage` for shared Android storage. Checks writable `~/storage/movies` / `~/storage/shared/Videos` (video) and `~/storage/music` / `~/storage/shared/Music` (audio). If missing, interactive mode prompts to create the folder or default to `~/storage/downloads` (headless defaults to `~/storage/downloads`). If shared storage is unavailable or unwritable, falls back to `downloads/`.
 
-## Linux environment variables
+## Linux and Termux environment variables
 
 - `MR_ROBOTO_PLAYLIST=yes` - in headless mode, download the full playlist when a video URL also has `list=`. (Pure `/playlist?list=...` URLs always download the playlist.)
-- `MR_ROBOTO_COOKIES=yes` - let headless mode retry with browser cookies on sign-in errors (desktop Linux).
-- `MR_ROBOTO_COOKIE_BROWSER=<browser>` - pick a specific browser for `--cookies-from-browser` (e.g. `firefox`, `brave:/path/to/profile`, or `none`).
-- `MR_ROBOTO_BRAVE_PROFILE=<path>` - override the auto-detected Brave profile path (useful for Snap/Flatpak or multiple profiles).
+- `MR_ROBOTO_COOKIE_FILE=<path>` - use a private Netscape-format cookie file for media that requires sign-in on Linux or Termux.
+- `MR_ROBOTO_COOKIES=yes` - allow headless desktop Linux to retry with browser cookies on an explicit sign-in error.
+- `MR_ROBOTO_COOKIE_BROWSER=<browser>` - choose a desktop Linux browser for `--cookies-from-browser` (e.g. `firefox`, `brave:/path/to/profile`, or `none`).
+- `MR_ROBOTO_BRAVE_PROFILE=<path>` - override the auto-detected Brave profile path on desktop Linux.
 - `MR_ROBOTO_JS_RUNTIME=<runtime>` - override JS runtime passed to `yt-dlp --js-runtimes` (e.g. `deno:/path/to/deno`, `node:/usr/bin/node`, or `none` to disable JS runtime detection and auto-download).
 - `MR_ROBOTO_FILE_MANAGER=<cmd>` - override the file manager used by `[O]`, `[8]`, and `--open` (e.g. `dolphin`, `yazi`, `ranger`).
 - `MR_ROBOTO_HOME=<dir>` - override the directory used for `bin/`, `state/`, `logs/`, and `cache/`.
 - `MR_ROBOTO_VENV=<dir>` - override the dedicated Python virtual environment path on Termux (default lookup order: `MR_ROBOTO_VENV`, `~/.venvs/roboto`, `<repo>/.venv`).
 - `MR_ROBOTO_INSTALL_IMPERSONATE=yes` - opt-in flag for `./roboto.sh --update` on Termux to install optional `cffi` + `curl_cffi` pinned against downgrading `yt-dlp`.
+
+### Using a cookie file on Linux or Termux
+
+Use an existing Netscape-format cookie file for a session authorized to access the media. Keep it outside the repository and, on Android, in Termux's private home directory. Mr. Roboto requires a readable regular file owned by your user with owner-only permissions. See [yt-dlp's cookie file FAQ](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp) and [YouTube account cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
+
+```bash
+chmod 600 "$HOME/.config/mr-roboto/cookies.txt"
+MR_ROBOTO_COOKIE_FILE="$HOME/.config/mr-roboto/cookies.txt" ./roboto.sh "<media-url>" high
+```
+
+The variable opts the run into file-based authentication from the first attempt. Mr. Roboto passes a private temporary copy to yt-dlp, skips yt-dlp configuration files in this mode, and deletes the copy at the end of the attempt. Set the variable again when resuming with the same file. Keep cookie files out of commits and issue reports.
 
 ## Android / Termux
 
@@ -49,7 +65,7 @@ MR_ROBOTO_INSTALL_IMPERSONATE=yes ./roboto.sh --update
 ### Reddit direct media vs. post extraction
 
 - **Direct media URLs** (such as `https://v.redd.it/<id>/HLSPlaylist.m3u8` or `DASH_*.mp4`) work and automatically include the stable Reddit media ID in the saved filename (`%(title)s [<id>].%(ext)s`) to prevent filename collisions.
-- **Reddit post URLs** (`reddit.com/r/.../comments/...`) frequently require authenticated browser sessions or are blocked upstream; because desktop browser cookie extraction is unavailable on Android/Termux, post-page extraction may fail. Prefer direct `v.redd.it` media URLs on Android when available.
+- **Reddit post URLs** (`reddit.com/r/.../comments/...`) can fail during extraction even when the direct `v.redd.it` media URL works.
 
 ### Platform differences (Android/Termux vs. Desktop)
 
@@ -85,10 +101,16 @@ chmod +x roboto.sh
 
 Check your network connection and run Mr. Roboto again. If it keeps failing, include the latest file from `logs/` when opening an issue.
 
-### Sign-in, bot-detection, and HTTP 403 errors
+### Download errors on Linux and Termux
 
-- **Explicit sign-in / bot verification** (e.g. YouTube `LOGIN_REQUIRED` / *"Sign in to confirm you're not a bot"*): Some sites intermittently request authentication on anonymous downloads. On desktop, Mr. Roboto can fall back to browser cookies (Edge on Windows; auto-detected Firefox, Brave, Chrome, Chromium, Vivaldi, or Opera on Linux). On Android/Termux, desktop browser cookie extraction is unavailable — if a YouTube bot check appears intermittently, wait and retry later, or verify `yt-dlp` and Node.js are up to date (`./roboto.sh --update` and `pkg upgrade`).
-- **Generic HTTP 403 Forbidden:** Treated separately from sign-in failures. Mr. Roboto retries up to 3 times and preserves `state/session.json` for resume; persistent 403 errors are commonly caused by an outdated `yt-dlp`, missing JS runtime, or upstream CDN/site blocks.
+- **Sign-in required** (`LOGIN_REQUIRED`, an age-confirmation request, or another explicit authentication error). Use `MR_ROBOTO_COOKIE_FILE` for an account that can access the media. Desktop Linux also offers one browser-cookie retry with interactive consent or `MR_ROBOTO_COOKIES=yes` in direct mode.
+- **Bot verification** (for example, YouTube asks you to confirm you are human). Mr. Roboto stops retrying and retains resumable state. Check the URL on the site and try again later. Intermittent verification has occurred in both native Termux and SSH sessions.
+- **HTTP 403 Forbidden.** The server refused the request. Check whether the URL is still accessible.
+- **Rate limiting** (for example, HTTP 429). Wait before resuming. Mr. Roboto stops its retry loop for this failure.
+- **JavaScript challenge failure.** Update yt-dlp and check the runtime details below.
+- **Temporary network or server error** (for example, a read timeout or HTTP 503). Check your connection and try again later.
+
+Mr. Roboto makes up to three download attempts for generic HTTP 403 and temporary network errors. These failures preserve the resume state, partial files, and playlist archives.
 
 ### YouTube JavaScript runtime warning
 
