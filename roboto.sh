@@ -2020,7 +2020,13 @@ start_download() {
         YTDLP_IN_OWN_PGID=false
         if command -v setsid &>/dev/null; then
             YTDLP_IN_OWN_PGID=true
-            setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
+            if $IS_TERMUX && [[ -t 0 ]]; then
+                # ISS-024: on Termux, setsid + </dev/null correlated with YouTube bot checks.
+                # Pass the TTY explicitly; bash would otherwise give async jobs /dev/null.
+                setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- <&0 &
+            else
+                setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
+            fi
         else
             "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
         fi

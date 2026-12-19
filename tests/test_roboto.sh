@@ -1482,6 +1482,168 @@ MR_ROBOTO_HOME="$sb" HOME="$t_home_ro" TERMUX_VERSION="0.118.0" PATH="$e_path" \
 assert_contains "Termux unwritable downloads falls back to local downloads" "--output $sb/downloads/" "$(cat "$args_log")"
 chmod 755 "$t_home_ro/storage/movies" "$t_home_ro/storage/downloads"
 
+# 48. Termux TTY stdin for setsid yt-dlp (ISS-024): TTY passed only on Termux + TTY + setsid;
+#     own process group, closed lock FD 9, Ctrl+C, resume and prompt input preserved.
+sb=$(make_sandbox t_termux_tty)
+p_path="$sb/ppath"
+mkdir -p "$p_path"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid readlink; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$p_path/$cmd"
+done
+cp "$sb/bin/$TEST_ARCH/ffmpeg" "$p_path/ffmpeg"
+cp "$sb/bin/$TEST_ARCH/deno" "$p_path/deno"
+rm -f "$sb/bin/$TEST_ARCH/yt-dlp"
+
+# Probe mock: records how yt-dlp was launched, then behaves like a successful single download.
+cat > "$p_path/yt-dlp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then echo "2026.12.12-mock"; exit 0; fi
+{
+    if [[ -t 0 ]]; then echo "tty0=1"; else echo "tty0=0"; fi
+    echo "fd0=$(readlink "/proc/$$/fd/0")"
+    if [[ -e "/proc/$$/fd/9" ]]; then echo "fd9=open"; else echo "fd9=closed"; fi
+    read -r -a st < "/proc/$$/stat"
+    if [[ "${st[4]}" == "$$" ]]; then echo "own_pgid=1"; else echo "own_pgid=0"; fi
+    echo "pid=$$"
+} > "${MOCK_PROBE_LOG:-/dev/null}"
+echo '[download] Destination: /tmp/Probe Video.f399.mp4'
+[[ -n "${MOCK_SLEEP:-}" ]] && sleep "$MOCK_SLEEP"
+echo '[download] 100% of 1.00MiB in 00:01 at 1.00MiB/s'
+echo '[Merger] Merging formats into "/tmp/Probe Video.mp4"'
+exit 0
+EOF
+chmod +x "$p_path/yt-dlp"
+
+# PTY runner: makes a pseudo-terminal the controlling TTY of roboto.sh, feeds input,
+# optionally sends a real Ctrl+C (\x03) once a marker file appears. Prints exit code.
+cat > "$sb/pty_run.py" <<'EOF'
+import fcntl, os, pty, subprocess, sys, termios, threading, time
+out_path = os.environ["PTY_OUT"]
+inp = os.environ.get("PTY_INPUT", "").encode().decode("unicode_escape")
+ctrlc_file = os.environ.get("PTY_CTRLC_AFTER_FILE", "")
+timeout = float(os.environ.get("PTY_TIMEOUT", "20"))
+env = {k: v for k, v in os.environ.items() if not k.startswith("PTY_")}
+master, slave = pty.openpty()
+def pre():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, preexec_fn=pre, env=env)
+os.close(slave)
+buf = bytearray()
+def reader():
+    while True:
+        try:
+            d = os.read(master, 4096)
+        except OSError:
+            break
+        if not d:
+            break
+        buf.extend(d)
+t = threading.Thread(target=reader, daemon=True)
+t.start()
+if inp:
+    os.write(master, inp.encode())
+if ctrlc_file:
+    end = time.time() + timeout
+    while time.time() < end and not os.path.exists(ctrlc_file):
+        time.sleep(0.05)
+    time.sleep(0.3)
+    os.write(master, b"\x03")
+try:
+    rc = p.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, 9)
+    rc = p.wait()
+t.join(1)
+os.close(master)
+with open(out_path, "wb") as f:
+    f.write(bytes(buf))
+print(rc)
+EOF
+
+t_home="$sb/home"
+mkdir -p "$t_home/storage/movies" "$t_home/storage/downloads"
+probe="$sb/probe.txt"
+
+# 48a: Termux + TTY + setsid (headless) -> yt-dlp gets the TTY, own PGID, lock FD 9 closed
+rm -f "$probe"
+rc=$(PTY_OUT="$sb/pty_a.out" MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" \
+    PATH="$p_path" MOCK_PROBE_LOG="$probe" \
+    python3 "$sb/pty_run.py" bash "$ROBOTO" "https://example.com/pty_a" high "$sb/out")
+probe_out=$(cat "$probe" 2>/dev/null || true)
+assert_eq "Termux TTY headless download exits 0" "0" "$rc"
+assert_contains "Termux TTY passes terminal stdin to yt-dlp" "tty0=1" "$probe_out"
+assert_contains "Termux TTY yt-dlp stdin is a pty, not /dev/null" "fd0=/dev/pts/" "$probe_out"
+assert_contains "Termux TTY yt-dlp keeps own process group" "own_pgid=1" "$probe_out"
+assert_contains "Termux TTY yt-dlp does not inherit lock FD 9" "fd9=closed" "$probe_out"
+
+# 48b: Termux without a TTY (piped stdin) -> unchanged /dev/null, prompts still read their lines
+rm -f "$probe"
+out=$(printf '2\nhttps://example.com/pty_b\n\nq\n' \
+    | MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" PATH="$p_path" \
+        MOCK_PROBE_LOG="$probe" bash "$ROBOTO" 2>&1 || true)
+probe_out=$(cat "$probe" 2>/dev/null || true)
+assert_contains "Termux non-TTY keeps yt-dlp stdin on /dev/null" "fd0=/dev/null" "$probe_out"
+assert_contains "Termux non-TTY yt-dlp keeps own process group" "own_pgid=1" "$probe_out"
+assert_contains "Termux non-TTY piped prompts reach Goodbye" "Goodbye." "$out"
+
+# 48c: Desktop Linux under a TTY -> unchanged /dev/null
+rm -f "$probe"
+rc=$(PTY_OUT="$sb/pty_c.out" MR_ROBOTO_HOME="$sb" HOME="$t_home" PATH="$p_path:/usr/bin:/bin" \
+    MOCK_PROBE_LOG="$probe" MR_ROBOTO_JS_RUNTIME="none" \
+    python3 "$sb/pty_run.py" bash "$ROBOTO" "https://example.com/pty_c" high "$sb/out")
+probe_out=$(cat "$probe" 2>/dev/null || true)
+assert_eq "desktop TTY headless download exits 0" "0" "$rc"
+assert_contains "desktop TTY keeps yt-dlp stdin on /dev/null" "fd0=/dev/null" "$probe_out"
+assert_contains "desktop TTY yt-dlp keeps own process group" "own_pgid=1" "$probe_out"
+
+# 48d: Termux + TTY without setsid -> non-setsid branch unchanged (/dev/null)
+np_path="$sb/nopath"
+mkdir -p "$np_path"
+for f in "$p_path"/*; do
+    [[ "$(basename "$f")" == "setsid" ]] && continue
+    ln -sf "$(readlink -f "$f")" "$np_path/$(basename "$f")"
+done
+rm -f "$probe"
+rc=$(PTY_OUT="$sb/pty_d.out" MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" \
+    PATH="$np_path" MOCK_PROBE_LOG="$probe" \
+    python3 "$sb/pty_run.py" bash "$ROBOTO" "https://example.com/pty_d" high "$sb/out")
+probe_out=$(cat "$probe" 2>/dev/null || true)
+assert_eq "Termux TTY without setsid exits 0" "0" "$rc"
+assert_contains "Termux TTY without setsid keeps /dev/null stdin" "fd0=/dev/null" "$probe_out"
+
+# 48e: Termux interactive under a TTY: prompt answers typed ahead are still read by roboto.sh
+rm -f "$probe"
+rc=$(PTY_OUT="$sb/pty_e.out" PTY_INPUT='2\nhttps://example.com/pty_e\n\nq\n' \
+    MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" PATH="$p_path" \
+    MOCK_PROBE_LOG="$probe" \
+    python3 "$sb/pty_run.py" bash "$ROBOTO")
+probe_out=$(cat "$probe" 2>/dev/null || true)
+assert_eq "Termux TTY interactive exits 0" "0" "$rc"
+assert_contains "Termux TTY interactive passes TTY to yt-dlp" "tty0=1" "$probe_out"
+assert_contains "Termux TTY interactive reads post-download prompt and reaches Goodbye" "Goodbye." "$(cat "$sb/pty_e.out")"
+
+# 48f: Termux + TTY Ctrl+C (real \x03 keystroke) -> exit 130, yt-dlp group killed, state kept, resume offered
+rm -f "$probe" "$sb/state/session.json"
+rc=$(PTY_OUT="$sb/pty_f.out" PTY_CTRLC_AFTER_FILE="$probe" PTY_TIMEOUT=20 \
+    MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" PATH="$p_path" \
+    MOCK_PROBE_LOG="$probe" MOCK_SLEEP=30 \
+    python3 "$sb/pty_run.py" bash "$ROBOTO" "https://example.com/pty_f" high "$sb/out")
+assert_eq "Termux TTY Ctrl+C exits 130" "130" "$rc"
+probe_pid=$(sed -n 's/^pid=//p' "$probe" 2>/dev/null || true)
+alive=0
+[[ -n "$probe_pid" ]] && kill -0 "$probe_pid" 2>/dev/null && alive=1
+assert_eq "Termux TTY Ctrl+C terminates yt-dlp" "0" "$alive"
+assert_eq "Termux TTY Ctrl+C preserves session.json" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+assert_eq "Termux TTY Ctrl+C cleans up cache/ytdlp_pipe.*" "0" "$(find "$sb/cache" -name 'ytdlp_pipe.*' | wc -l)"
+
+rc=$(PTY_OUT="$sb/pty_g.out" PTY_INPUT='Q\n' \
+    MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" PATH="$p_path" \
+    python3 "$sb/pty_run.py" bash "$ROBOTO")
+assert_contains "Termux TTY run after Ctrl+C offers resume" "Interrupted download detected" "$(cat "$sb/pty_g.out")"
+assert_eq "Termux TTY Q at resume prompt preserves session.json" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
