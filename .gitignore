@@ -24,8 +24,21 @@ cache/
 metadata/
 !metadata/.gitkeep
 
-# User configuration (may contain sensitive data)
+# User configuration and credentials (may contain sensitive data)
 config.json
+.env
+.env.*
+cookies.txt
+*cookies*.txt
+
+# Python virtual environments
+.venv/
+venv/
+.venvs/
+
+# Temporary / partial files
+*.tmp
+*.part
 
 # Windows
 Thumbs.db

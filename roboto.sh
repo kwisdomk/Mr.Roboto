@@ -240,13 +240,23 @@ acquire_lock() {
     fi
 }
 
+release_lock() {
+    if command -v flock &>/dev/null; then
+        exec 9>&- 2>/dev/null || true
+    fi
+    if [[ -n "$FALLBACK_LOCK_DIR" && -d "$FALLBACK_LOCK_DIR" ]]; then
+        rm -rf "$FALLBACK_LOCK_DIR"
+        FALLBACK_LOCK_DIR=""
+    fi
+}
+
 init_env() {
     local d
     for d in "$BIN_DIR" "$LOG_DIR" "$STATE_DIR" "$ARCHIVE_DIR" "$CACHE_DIR" "$SCRIPT_DIR/downloads"; do
         mkdir -p "$d"
     done
     acquire_lock
-    find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_out.*' -o -name 'yt-dlp.tmp.*' -o -name 'deno.zip.*' -o -name 'ffmpeg.tar.xz.*' \) -mmin +60 -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_out.*' -o -name 'yt-dlp.tmp.*' -o -name 'deno.zip.*' -o -name 'ffmpeg.tar.xz.*' -o -name 'pip_constraints.*' \) -mmin +60 -delete 2>/dev/null || true
     find "$CACHE_DIR" -maxdepth 1 \( -name 'ytdlp_pipe.*' -o -name 'ffmpeg_extract.*' \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
     init_logging
     if $IS_TERMUX; then
@@ -260,8 +270,35 @@ init_env() {
 # Dependencies
 # =============================================================================
 
+_resolve_termux_venv() {
+    if [[ -n "${MR_ROBOTO_VENV:-}" ]]; then
+        printf '%s' "$MR_ROBOTO_VENV"
+        return 0
+    fi
+    local cand
+    for cand in "$HOME/.venvs/roboto" "$SCRIPT_DIR/.venv"; do
+        if [[ -x "$cand/bin/yt-dlp" ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    for cand in "$HOME/.venvs/roboto" "$SCRIPT_DIR/.venv"; do
+        if [[ -x "$cand/bin/python" || -x "$cand/bin/python3" || -x "$cand/bin/pip" ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    printf '%s' "$HOME/.venvs/roboto"
+}
+
 find_binary() {
     if $IS_TERMUX; then
+        local venv_dir
+        venv_dir=$(_resolve_termux_venv)
+        if [[ -x "$venv_dir/bin/$1" ]]; then
+            printf '%s' "$venv_dir/bin/$1"
+            return 0
+        fi
         if command -v "$1" &>/dev/null; then
             command -v "$1"
             return 0
@@ -292,7 +329,7 @@ _download_file() {
 install_ytdlp() {
     if $IS_TERMUX; then
         log ERROR "Refusing to download Linux yt-dlp binary on Termux."
-        printf '%s\n' "${R}[ERROR] Bundled Linux yt-dlp binaries are incompatible with Termux. Install via: pkg install yt-dlp${N}" >&2
+        printf '%s\n' "${R}[ERROR] Bundled Linux yt-dlp binaries are incompatible with Termux. Use a dedicated Python venv (yt-dlp[default]).${N}" >&2
         return 1
     fi
     printf '  %s\n' "${Y}Downloading yt-dlp...${N}"
@@ -477,6 +514,99 @@ detect_js_runtime() {
     return 1
 }
 
+_termux_ytdlp_pkg_version() {
+    local venv_dir="$1" py_bin="" ver=""
+    if [[ -x "$venv_dir/bin/python" ]]; then
+        py_bin="$venv_dir/bin/python"
+    elif [[ -x "$venv_dir/bin/python3" ]]; then
+        py_bin="$venv_dir/bin/python3"
+    fi
+    if [[ -n "$py_bin" ]]; then
+        ver=$("$py_bin" -c 'import importlib.metadata as m; print(m.version("yt-dlp"))' 2>/dev/null || true)
+    fi
+    if [[ -z "$ver" && -x "$venv_dir/bin/yt-dlp" ]]; then
+        ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || true)
+        ver=$(python3 - "$ver" <<'PYEOF' 2>/dev/null || printf '%s' "$ver"
+import re, sys
+raw = sys.argv[1].strip()
+m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", raw)
+if m:
+    print(f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))}{m.group(4)}")
+else:
+    print(raw)
+PYEOF
+)
+    fi
+    printf '%s' "$ver"
+}
+
+_setup_termux_venv() {
+    local venv_dir="$1"
+    if [[ ! -x "$venv_dir/bin/pip" ]]; then
+        printf '  %s\n' "${Y}Creating dedicated Python venv at ${venv_dir}...${N}"
+        log INFO "Creating Termux Python venv: $venv_dir"
+        if ! python3 -m venv "$venv_dir" 9>&-; then
+            log ERROR "Failed to create Termux Python venv at $venv_dir"
+            printf '%s\n' "${R}[ERROR] Failed to create Python venv at ${venv_dir}.${N}" >&2
+            return 1
+        fi
+    fi
+    printf '  %s\n' "${Y}Installing yt-dlp and yt-dlp-ejs into ${venv_dir}...${N}"
+    log INFO "Installing yt-dlp[default] into Termux venv: $venv_dir"
+    if ! "$venv_dir/bin/pip" install --upgrade --upgrade-strategy only-if-needed "yt-dlp[default]" 9>&-; then
+        log ERROR "pip install yt-dlp[default] failed in $venv_dir"
+        printf '%s\n' "${R}[ERROR] Failed to install yt-dlp[default] in ${venv_dir}.${N}" >&2
+        return 1
+    fi
+    if [[ ! -x "$venv_dir/bin/yt-dlp" ]]; then
+        log ERROR "yt-dlp binary not found after venv install: $venv_dir/bin/yt-dlp"
+        printf '%s\n' "${R}[ERROR] yt-dlp was not found at ${venv_dir}/bin/yt-dlp after installation.${N}" >&2
+        return 1
+    fi
+    local ver
+    ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || printf '?')
+    log INFO "Termux venv yt-dlp ready: $venv_dir/bin/yt-dlp ($ver)"
+    printf '  %s\n' "${G}[OK] yt-dlp (${ver}) ready in ${venv_dir}${N}"
+    return 0
+}
+
+_install_termux_optional_impersonate() {
+    local venv_dir="$1"
+    if [[ ! -x "$venv_dir/bin/pip" || ! -x "$venv_dir/bin/yt-dlp" ]]; then
+        log WARN "Skipping optional impersonate install: venv yt-dlp/pip missing in $venv_dir"
+        printf '  %s\n' "${Y}[WARN] Install yt-dlp in ${venv_dir} before installing optional curl_cffi.${N}"
+        return 1
+    fi
+    local cur_pkg_ver cur_cli_ver constraint_file
+    cur_pkg_ver=$(_termux_ytdlp_pkg_version "$venv_dir")
+    cur_cli_ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || printf '?')
+    if [[ -z "$cur_pkg_ver" ]]; then
+        log WARN "Could not determine installed yt-dlp version; skipping optional curl_cffi install."
+        printf '  %s\n' "${Y}[WARN] Could not pin yt-dlp version; skipping optional curl_cffi install.${N}"
+        return 1
+    fi
+    constraint_file="$CACHE_DIR/pip_constraints.$$"
+    CURRENT_TMP_FILE="$constraint_file"
+    printf 'yt-dlp==%s\n' "$cur_pkg_ver" > "$constraint_file"
+
+    printf '  %s\n' "${Y}Installing optional cffi + curl_cffi (pinned: yt-dlp==${cur_pkg_ver})...${N}"
+    log INFO "Installing optional cffi/curl_cffi in $venv_dir with constraint yt-dlp==$cur_pkg_ver"
+    local rc=0
+    if ! "$venv_dir/bin/pip" install --upgrade-strategy only-if-needed -c "$constraint_file" cffi curl_cffi 9>&-; then
+        rc=1
+        log WARN "Optional cffi/curl_cffi install failed or incompatible with yt-dlp==$cur_pkg_ver; yt-dlp preserved."
+        printf '  %s\n' "${Y}[WARN] Optional curl_cffi install failed or is incompatible with yt-dlp ${cur_cli_ver}; existing yt-dlp kept.${N}"
+    else
+        local after_ver
+        after_ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || printf '?')
+        log INFO "Optional cffi/curl_cffi installed in $venv_dir (yt-dlp: $cur_cli_ver -> $after_ver)"
+        printf '  %s\n' "${G}[OK] Optional impersonation support (cffi/curl_cffi) installed (yt-dlp: ${after_ver})${N}"
+    fi
+    rm -f "$constraint_file"
+    CURRENT_TMP_FILE=""
+    return "$rc"
+}
+
 check_deps() {
     printf '  Checking dependencies...\n'
     log INFO "Checking dependencies..."
@@ -484,7 +614,7 @@ check_deps() {
     if ! command -v python3 &>/dev/null; then
         log ERROR "python3 not found."
         if $IS_TERMUX; then
-            printf '%s\n' "${R}[ERROR] python3 is required. Install it in Termux: pkg install python${N}" >&2
+            printf '%s\n' "${R}[ERROR] python3 is required. Install native packages in Termux: pkg install python ffmpeg nodejs${N}" >&2
         else
             printf '%s\n' "${R}[ERROR] python3 is required. Install python3 (e.g. 'sudo pacman -S python' or 'sudo apt install python3') and retry.${N}" >&2
         fi
@@ -498,24 +628,54 @@ check_deps() {
             log INFO "Standalone --update on Termux; skipping binary checks."
             return 0
         fi
-        local -a missing_pkgs=()
-        ytdlp_bin=$(find_binary yt-dlp || true)
-        if [[ -z "$ytdlp_bin" ]]; then
-            missing_pkgs+=(yt-dlp)
-        else
-            log INFO "yt-dlp: $ytdlp_bin"
-        fi
+
+        local venv_dir missing_ffmpeg=false missing_ytdlp=false
+        venv_dir=$(_resolve_termux_venv)
+
         ffmpeg_bin=$(find_binary ffmpeg || true)
         if [[ -z "$ffmpeg_bin" ]]; then
-            missing_pkgs+=(ffmpeg)
+            missing_ffmpeg=true
         else
             log INFO "ffmpeg: $ffmpeg_bin"
         fi
-        if (( ${#missing_pkgs[@]} > 0 )); then
-            log ERROR "Missing required Termux packages: ${missing_pkgs[*]}"
-            printf '%s\n' "${R}[ERROR] Missing required packages on Termux: ${missing_pkgs[*]}${N}" >&2
+
+        ytdlp_bin=$(find_binary yt-dlp || true)
+        if [[ -z "$ytdlp_bin" ]]; then
+            if ! $HEADLESS_MODE && [[ -t 0 && -t 1 ]] && ! $missing_ffmpeg; then
+                printf '\n  %s\n' "${Y}yt-dlp was not found in ${venv_dir} or PATH.${N}"
+                local venv_ans=""
+                if read -r -p "  Create Python venv at ${venv_dir} and install yt-dlp + yt-dlp-ejs? [y/N]: " venv_ans; then
+                    venv_ans=$(_trim "$venv_ans")
+                    case "${venv_ans^^}" in
+                        Y|YES)
+                            if _setup_termux_venv "$venv_dir"; then
+                                ytdlp_bin=$(find_binary yt-dlp || true)
+                            fi
+                            ;;
+                    esac
+                fi
+            fi
+            if [[ -z "$ytdlp_bin" ]]; then
+                missing_ytdlp=true
+            else
+                log INFO "yt-dlp: $ytdlp_bin"
+            fi
+        else
+            log INFO "yt-dlp: $ytdlp_bin"
+        fi
+
+        if $missing_ffmpeg || $missing_ytdlp; then
             printf '%s\n' "${D}Bundled Linux binaries are incompatible with Android/Termux.${N}" >&2
-            printf '%s\n' "${C}Install native packages: pkg install ${missing_pkgs[*]}${N}" >&2
+            if $missing_ffmpeg; then
+                log ERROR "Missing required native Termux package: ffmpeg"
+                printf '%s\n' "${R}[ERROR] Missing native Termux package: ffmpeg${N}" >&2
+                printf '%s\n' "${C}Install native packages: pkg install python ffmpeg nodejs${N}" >&2
+            fi
+            if $missing_ytdlp; then
+                log ERROR "Missing yt-dlp on Termux (venv: $venv_dir)"
+                printf '%s\n' "${R}[ERROR] Missing yt-dlp (checked ${venv_dir} and PATH).${N}" >&2
+                printf '%s\n' "${C}Set up dedicated venv: python3 -m venv \"${venv_dir}\" && \"${venv_dir}/bin/pip\" install -U \"yt-dlp[default]\"${N}" >&2
+            fi
             exit 1
         fi
     else
@@ -572,10 +732,52 @@ check_deps() {
 
 update_tools() {
     if $IS_TERMUX; then
-        log INFO "Skipping bundled tool updates on Termux."
-        printf '\n  %s\n' "${Y}[INFO] Bundled Linux tool downloads are disabled on Termux.${N}"
-        printf '  %s\n'   "${C}Update native packages with: pkg upgrade${N}"
-        return 0
+        local venv_dir rc=0
+        venv_dir=$(_resolve_termux_venv)
+        printf '\n  %s\n' "${C}Updating Termux Python environment (${venv_dir})...${N}"
+        log INFO "Termux update_tools: venv=$venv_dir"
+
+        if [[ -x "$venv_dir/bin/pip" ]]; then
+            local old_ver="none" new_ver="?"
+            [[ -x "$venv_dir/bin/yt-dlp" ]] && old_ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || printf '?')
+            printf '  %s\n' "${Y}Upgrading yt-dlp and yt-dlp-ejs (current: ${old_ver})...${N}"
+            if "$venv_dir/bin/pip" install --upgrade --upgrade-strategy only-if-needed "yt-dlp[default]" 9>&-; then
+                [[ -x "$venv_dir/bin/yt-dlp" ]] && new_ver=$("$venv_dir/bin/yt-dlp" --version 2>/dev/null || printf '?')
+                log INFO "Termux venv yt-dlp version: ${old_ver} -> ${new_ver}"
+                printf '  %s\n' "${G}[OK] yt-dlp: ${new_ver}${N}"
+            else
+                log WARN "Termux venv yt-dlp upgrade failed; keeping ${old_ver}"
+                printf '  %s\n' "${Y}[WARN] yt-dlp upgrade failed (keeping ${old_ver})${N}"
+                rc=1
+            fi
+        elif ! $HEADLESS_MODE && [[ -t 0 && -t 1 ]]; then
+            printf '  %s\n' "${Y}No dedicated Python venv found at ${venv_dir}.${N}"
+            local setup_ans=""
+            if read -r -p "  Create ${venv_dir} and install yt-dlp + yt-dlp-ejs? [y/N]: " setup_ans; then
+                setup_ans=$(_trim "$setup_ans")
+                case "${setup_ans^^}" in
+                    Y|YES)
+                        _setup_termux_venv "$venv_dir" || rc=1
+                        ;;
+                    *)
+                        printf '  %s\n' "${D}Skipped venv creation. Manual setup:${N}"
+                        printf '  %s\n' "${C}python3 -m venv \"${venv_dir}\" && \"${venv_dir}/bin/pip\" install -U \"yt-dlp[default]\"${N}"
+                        ;;
+                esac
+            fi
+        else
+            log INFO "Termux venv not found at $venv_dir; skipping non-interactive creation."
+            printf '  %s\n' "${Y}[INFO] Bundled Linux tool downloads are disabled on Termux.${N}"
+            printf '  %s\n' "${D}No dedicated Python venv found at ${venv_dir}.${N}"
+            printf '  %s\n' "${C}Create one: python3 -m venv \"${venv_dir}\" && \"${venv_dir}/bin/pip\" install -U \"yt-dlp[default]\"${N}"
+        fi
+
+        if [[ "${MR_ROBOTO_INSTALL_IMPERSONATE:-}" == "yes" ]] && [[ -x "$venv_dir/bin/pip" ]]; then
+            _install_termux_optional_impersonate "$venv_dir" || rc=1
+        fi
+
+        printf '  %s\n' "${D}Native Termux packages (python, ffmpeg, nodejs) are managed via: ${C}pkg upgrade${N}"
+        return "$rc"
     fi
     printf '\n  %s\n' "${C}Updating bundled tools...${N}"
     log INFO "Updating bundled tools..."
@@ -663,7 +865,7 @@ Usage:
 Options:
   -h, --help      Show this help message and exit
   -V, --version   Show version and exit
-  -u, --update    Update bundled yt-dlp and Deno binaries
+  -u, --update    Update bundled yt-dlp/Deno (or Termux Python venv yt-dlp)
   -o, --open      Open download location in file manager after download
   --              End option parsing (treat remaining args as positional)
 
@@ -679,7 +881,7 @@ Interactive controls:
   [1]-[6]         Select video or audio profile
   [7]             Show download history (with saved paths)
   [8]             Open download location in file manager or terminal shell
-  [9]             Update bundled yt-dlp and Deno binaries
+  [9]             Update yt-dlp / Deno (or Termux Python venv)
   q / quit / exit Exit Mr. Roboto from menu or prompts (Ctrl+C to interrupt)
   b / back        Return to the main menu from a sub-prompt
 
@@ -691,6 +893,8 @@ Environment variables:
   MR_ROBOTO_JS_RUNTIME=SPEC      Override yt-dlp JS runtime (e.g. deno:/path, node:/path, none)
   MR_ROBOTO_FILE_MANAGER=CMD     Override file manager command (e.g. dolphin, yazi, ranger)
   MR_ROBOTO_HOME=DIR             Override directory for bin/, state/, logs/, and cache/
+  MR_ROBOTO_VENV=DIR             Override Termux Python venv path (default: ~/.venvs/roboto or .venv)
+  MR_ROBOTO_INSTALL_IMPERSONATE=yes  Opt-in cffi/curl_cffi install during Termux --update (pinned)
 
 See HELP.md for troubleshooting and issue reporting.
 EOF
@@ -752,7 +956,11 @@ show_menu() {
     printf '%s\n' "${D}  +---------------------------------------------------------+${N}"
     _box_line "$C" "[7] Download history"
     _box_line "$C" "[8] Open file manager / location"
-    _box_line "$C" "[9] Update tools (yt-dlp / Deno)"
+    if $IS_TERMUX; then
+        _box_line "$C" "[9] Update tools (Termux venv)"
+    else
+        _box_line "$C" "[9] Update tools (yt-dlp / Deno)"
+    fi
     _box_line "$R" "[Q] Quit"
     printf '%s\n' "${D}  +---------------------------------------------------------+${N}"
     printf '\n'
@@ -1304,10 +1512,12 @@ switch_to_location() {
     log INFO "Opening subshell ($user_shell) at: $abs_dir"
 
     trap '' INT
+    release_lock
     set +e
-    (cd "$abs_dir" && "$user_shell" 9>&-)
+    (cd "$abs_dir" && exec "$user_shell") 9>&-
     set -e
     trap on_sigint INT
+    acquire_lock
 
     printf '\n  %s\n' "${D}Returned to Mr. Roboto.${N}"
     return 0
@@ -1509,6 +1719,10 @@ get_cookie_browser() {
         return 0
     fi
 
+    if $IS_TERMUX; then
+        return 1
+    fi
+
     local spec
     spec=$(python3 - "$HOME" <<'PYEOF' 2>/dev/null || true
 import os, sys
@@ -1587,9 +1801,9 @@ PYEOF
     printf '%s' "$spec"
 }
 
-# Parses yt-dlp output once and prints 11 tab-separated summary fields:
-#   newly_completed \t archive_skips \t unavailable_errors \t other_errors \t
-#   zero_items \t interrupted \t non_retryable \t auth_failure \t bot_check \t title \t last_file
+# Parses yt-dlp output once and prints 13 tab-separated summary fields:
+#   newly_completed \t already_downloaded \t archive_skips \t unavailable_errors \t other_errors \t
+#   zero_items \t interrupted \t non_retryable \t auth_failure \t http_403 \t bot_check \t title \t last_file
 inspect_ytdlp_output() {
     local out_file="$1" fallback_url="$2" audio_only_flag="${3:-0}"
     python3 - "$out_file" "$fallback_url" "$audio_only_flag" <<'PYEOF'
@@ -1603,7 +1817,7 @@ try:
     with open(out_file, "r", encoding="utf-8", errors="replace") as f:
         raw = f.read()
 except OSError:
-    print(f"0\t0\t0\t0\t0\t0\t0\t0\t0\t{fallback_url}\t-")
+    print(f"0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{fallback_url}\t-")
     sys.exit(0)
 
 raw = ANSI_RE.sub("", raw)
@@ -1631,6 +1845,7 @@ playlist_title = None
 single_title = None
 last_file = None
 newly_completed = set()
+already_downloaded = set()
 archive_skips = 0
 error_lines = []
 unavailable_errors = 0
@@ -1695,9 +1910,10 @@ for ln in lines:
         pending_single = None
         path_val = m.group(1).strip().strip('"')
         t = clean_title(path_val)
-        newly_completed.add(t)
-        single_title = t
-        last_file = path_val
+        if not FMT_DEST_RE.search(path_val):
+            already_downloaded.add(t)
+            single_title = t
+            last_file = path_val
         continue
 
     m = re.search(r"\[download\]\s+Destination:\s+(.+)$", ln)
@@ -1716,6 +1932,7 @@ for ln in lines:
         last_file = pending_single.strip('"')
         pending_single = None
 
+already_only = already_downloaded - newly_completed
 error_text = "\n".join(error_lines) if error_lines else text
 zero_items = 1 if "Downloading 0 items" in text else 0
 interrupted = 1 if any(
@@ -1732,8 +1949,11 @@ auth_failure = 1 if re.search(
     r"sign in to confirm|confirm you.?re not a bot|requires authentication|"
     r"authentication is required|use --cookies(?:-from-browser)?.*authentication|"
     r"private video|age[- ]restricted|"
-    r"http error 401|http error 403|login(?: is)? required|sign in required",
+    r"http error 401|login(?: is)? required|sign in required",
     error_text, re.I
+) else 0
+http_403 = 1 if (
+    auth_failure == 0 and re.search(r"http error 403", error_text, re.I)
 ) else 0
 
 title = f"Playlist: {playlist_title}" if playlist_title else (single_title or fallback_url)
@@ -1741,8 +1961,9 @@ title = title.replace("\t", " ").replace("\n", " ") or fallback_url
 file_out = (last_file or "-").replace("\t", " ").replace("\n", " ") or "-"
 
 print(
-    f"{len(newly_completed)}\t{archive_skips}\t{unavailable_errors}\t"
-    f"{other_errors}\t{zero_items}\t{interrupted}\t{non_retryable}\t{auth_failure}\t{bot_check}\t{title}\t{file_out}"
+    f"{len(newly_completed)}\t{len(already_only)}\t{archive_skips}\t{unavailable_errors}\t"
+    f"{other_errors}\t{zero_items}\t{interrupted}\t{non_retryable}\t{auth_failure}\t"
+    f"{http_403}\t{bot_check}\t{title}\t{file_out}"
 )
 PYEOF
 }
@@ -1842,6 +2063,47 @@ PYEOF
 # Download runner
 # =============================================================================
 
+_output_template() {
+    local dir="$1" url="$2"
+    local stable_id=""
+    stable_id=$(python3 - "$url" <<'PYEOF' 2>/dev/null || true
+import hashlib, os, re, sys
+from urllib.parse import parse_qsl, urlparse
+
+raw = sys.argv[1]
+u = urlparse(raw)
+host = (u.hostname or "").lower()
+path = u.path or ""
+segs = [s for s in path.split("/") if s]
+
+# Direct Reddit media hosts carry a stable media ID in the first path segment.
+if host in ("v.redd.it", "i.redd.it") and segs:
+    cand = os.path.splitext(segs[0])[0]
+    if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", cand):
+        print(cand)
+        sys.exit(0)
+
+# Direct media / manifest URLs often yield generic titles (e.g. HLSPlaylist, DASH_720, index).
+MEDIA_EXTS = {
+    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".ts",
+    ".m3u8", ".mpd", ".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav", ".aac",
+}
+ext = os.path.splitext(path.lower())[1]
+if ext in MEDIA_EXTS:
+    stable_qs = sorted((k, v) for k, v in parse_qsl(u.query, keep_blank_values=False) if k.lower() in ("id", "v", "file", "media"))
+    key = f"{host}{path}"
+    if stable_qs:
+        key += "?" + "&".join(f"{k}={v}" for k, v in stable_qs)
+    print(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8])
+PYEOF
+)
+    if [[ -n "$stable_id" ]]; then
+        printf '%s/%%(title)s [%s].%%(ext)s' "$dir" "$stable_id"
+    else
+        printf '%s/%%(title)s.%%(ext)s' "$dir"
+    fi
+}
+
 start_download() {
     local url="$1" profile="$2" dir="$3" saved_playlist_mode="${4:-}"
     LAST_DOWNLOADED_FILE=""
@@ -1922,6 +2184,9 @@ start_download() {
     save_state "$url" "$profile" "$dir" "$pl_state"
     IN_DOWNLOAD=true
 
+    local output_tmpl
+    output_tmpl=$(_output_template "$dir" "$url")
+
     local -a core=(
         --format "$fmt"
         --ffmpeg-location "$ffmpeg_dir"
@@ -1932,7 +2197,7 @@ start_download() {
         "$playlist_flag"
         --embed-thumbnail
         --embed-metadata
-        --output "$dir/%(title)s.%(ext)s"
+        --output "$output_tmpl"
     )
 
     if [[ -n "$JS_RUNTIME_SPEC" ]]; then
@@ -2020,13 +2285,7 @@ start_download() {
         YTDLP_IN_OWN_PGID=false
         if command -v setsid &>/dev/null; then
             YTDLP_IN_OWN_PGID=true
-            if $IS_TERMUX && [[ -t 0 ]]; then
-                # ISS-024: on Termux, setsid + </dev/null correlated with YouTube bot checks.
-                # Pass the TTY explicitly; bash would otherwise give async jobs /dev/null.
-                setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- <&0 &
-            else
-                setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
-            fi
+            setsid "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
         else
             "$ytdlp" "${run_args[@]}" > "$pipe_file" 2>&1 9>&- </dev/null &
         fi
@@ -2047,13 +2306,13 @@ start_download() {
             log WARN "Output capture tee exited with code $tee_rc."
         fi
 
-        local newly_completed archive_skips unavailable_errors other_errors
-        local zero_items interrupted non_retryable auth_failure bot_check title last_file
-        IFS=$'\t' read -r newly_completed archive_skips unavailable_errors other_errors \
-            zero_items interrupted non_retryable auth_failure bot_check title last_file \
+        local newly_completed already_downloaded archive_skips unavailable_errors other_errors
+        local zero_items interrupted non_retryable auth_failure http_403 bot_check title last_file
+        IFS=$'\t' read -r newly_completed already_downloaded archive_skips unavailable_errors other_errors \
+            zero_items interrupted non_retryable auth_failure http_403 bot_check title last_file \
             < <(inspect_ytdlp_output "$out_file" "$url" "$audio_only_flag")
         [[ "$last_file" == "-" ]] && last_file=""
-        local total_completed=$((newly_completed + archive_skips))
+        local total_completed=$((newly_completed + already_downloaded + archive_skips))
 
         if [[ $exit_code -eq 0 ]]; then
             if [[ "$zero_items" -eq 1 && "$total_completed" -eq 0 ]]; then
@@ -2066,12 +2325,22 @@ start_download() {
                 rm -f "$out_file"; CURRENT_OUT_FILE=""
                 return 1
             fi
-            log INFO "Download completed: $title"
-            printf '\n  %s\n' "${G}Download complete!${N}"
             if ! $is_playlist && [[ -n "$last_file" && -f "$last_file" ]]; then
                 LAST_DOWNLOADED_FILE="$last_file"
             fi
-            save_history "$title" "$url" "$profile" "$dir" "completed"
+            if [[ "$newly_completed" -eq 0 && ( "$already_downloaded" -gt 0 || "$archive_skips" -gt 0 ) ]]; then
+                log INFO "Already downloaded (no new files): $title"
+                if $is_playlist && [[ "$archive_skips" -gt 0 ]]; then
+                    printf '\n  %s\n' "${Y}Already downloaded - all playlist items are already in the archive.${N}"
+                else
+                    printf '\n  %s\n' "${Y}Already downloaded - file already exists.${N}"
+                fi
+                save_history "$title" "$url" "$profile" "$dir" "already-downloaded"
+            else
+                log INFO "Download completed: $title"
+                printf '\n  %s\n' "${G}Download complete!${N}"
+                save_history "$title" "$url" "$profile" "$dir" "completed"
+            fi
             clear_state
             IN_DOWNLOAD=false
             success=true
@@ -2124,9 +2393,16 @@ start_download() {
                     rm -f "$out_file"; CURRENT_OUT_FILE=""
                     return 1
                 elif [[ -z "$cookie_browser" ]]; then
-                    printf '\n  %s\n' "${R}Download failed (sign-in required). No supported browser found for cookies.${N}"
-                    printf '  %s\n'   "${Y}Install Firefox or Brave/Chrome and sign in to enable cookie fallback.${N}"
-                    log ERROR "Auth failure; no browser available for cookie fallback."
+                    if $IS_TERMUX; then
+                        printf '\n  %s\n' "${R}Download failed - site requested sign-in or bot verification.${N}"
+                        printf '  %s\n'   "${D}Desktop browser cookie extraction is not available on Android/Termux.${N}"
+                        printf '  %s\n'   "${D}If intermittent, wait and retry, or try a direct media URL where supported.${N}"
+                        log ERROR "Auth failure on Termux; browser cookie fallback unavailable."
+                    else
+                        printf '\n  %s\n' "${R}Download failed (sign-in required). No supported browser found for cookies.${N}"
+                        printf '  %s\n'   "${Y}Install Firefox or Brave/Chrome and sign in to enable cookie fallback.${N}"
+                        log ERROR "Auth failure; no browser available for cookie fallback."
+                    fi
                     clear_state
                     IN_DOWNLOAD=false
                     rm -f "$out_file"; CURRENT_OUT_FILE=""
@@ -2190,9 +2466,16 @@ start_download() {
                     YTDLP_PID=""
                 fi
             else
-                printf '\n  %s\n' "${R}Download failed after $max attempts.${N}"
-                printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
-                log ERROR "Download failed after $max attempts; state preserved for resume."
+                if [[ "$http_403" -eq 1 ]]; then
+                    printf '\n  %s\n' "${R}Download failed after $max attempts (HTTP 403 Forbidden).${N}"
+                    printf '  %s\n'   "${D}The site or CDN rejected the request. Try './roboto.sh --update' or verify your JS runtime/URL.${N}"
+                    printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
+                    log ERROR "Download failed after $max attempts (HTTP 403 Forbidden); state preserved for resume."
+                else
+                    printf '\n  %s\n' "${R}Download failed after $max attempts.${N}"
+                    printf '  %s\n'   "${D}State preserved - run again to resume. Check logs/ for details.${N}"
+                    log ERROR "Download failed after $max attempts; state preserved for resume."
+                fi
                 IN_DOWNLOAD=false
                 rm -f "$out_file"; CURRENT_OUT_FILE=""
                 return 1

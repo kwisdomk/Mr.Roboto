@@ -262,6 +262,25 @@ case "${MOCK_SCENARIO:-single_ok}" in
         echo 'ERROR: Postprocessing: WARNING: unable to obtain file audio codec with ffprobe'
         exit 1
         ;;
+    already_downloaded)
+        echo '[download] /tmp/Existing Clip.mp4 has already been downloaded'
+        exit 0
+        ;;
+    playlist_all_archived)
+        echo '[download] Downloading playlist: Saved Mix'
+        echo '[download] item1: has already been recorded in the archive'
+        echo '[download] item2: has already been recorded in the archive'
+        exit 0
+        ;;
+    http_403_generic)
+        echo '[download] Destination: /tmp/Blocked Clip.f401.mp4'
+        echo 'ERROR: unable to download video data: HTTP Error 403: Forbidden'
+        exit 1
+        ;;
+    bot_auth_error)
+        echo "ERROR: [youtube] bot1: Sign in to confirm you're not a bot."
+        exit 1
+        ;;
 esac
 EOF
     chmod +x "$dir/bin/$TEST_ARCH/yt-dlp"
@@ -1334,21 +1353,23 @@ assert_eq "silent-video audio extraction error stops on attempt 1" "1" "$(wc -l 
 # 45. Termux detection blocks Linux binary auto-downloads and --update
 sb=$(make_sandbox t_termux_guards)
 min_path="$sb/minpath"
-mkdir -p "$min_path"
+t_home_45="$sb/home45"
+mkdir -p "$min_path" "$t_home_45"
 for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
     p=$(command -v "$cmd" 2>/dev/null || true)
     [[ -n "$p" ]] && ln -sf "$p" "$min_path/$cmd"
 done
-# Remove sandbox bin binaries so Termux must resolve from PATH
+# Remove sandbox bin binaries so Termux must resolve from venv/PATH
 rm -f "$sb/bin/$TEST_ARCH/yt-dlp" "$sb/bin/$TEST_ARCH/ffmpeg" "$sb/bin/$TEST_ARCH/deno"
 
 set +e
-out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t_home_45" TERMUX_VERSION="0.118.0" PATH="$min_path" \
     bash "$ROBOTO" "https://example.com/termux1" high "$sb/out" 2>&1)
 rc=$?
 set -e
 assert_eq "Termux missing deps exits 1" "1" "$rc"
-assert_contains "Termux missing deps prints pkg install hint" "pkg install yt-dlp ffmpeg" "$out"
+assert_contains "Termux missing deps prints native pkg install hint" "pkg install python ffmpeg nodejs" "$out"
+assert_contains "Termux missing deps prints venv yt-dlp setup hint" "yt-dlp[default]" "$out"
 assert_eq "Termux missing deps does not download yt-dlp" "0" "$([[ -e "$sb/bin/$TEST_ARCH/yt-dlp" ]] && echo 1 || echo 0)"
 assert_eq "Termux missing deps does not download ffmpeg" "0" "$([[ -e "$sb/bin/$TEST_ARCH/ffmpeg" ]] && echo 1 || echo 0)"
 
@@ -1360,16 +1381,17 @@ printf '#!/usr/bin/env bash\nexit 99\n' > "$sb/bin/$TEST_ARCH/yt-dlp"
 chmod +x "$sb/bin/$TEST_ARCH/yt-dlp"
 
 set +e
-out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t_home_45" TERMUX_VERSION="0.118.0" PATH="$min_path" \
     bash "$ROBOTO" --update 2>&1)
 rc=$?
 set -e
-assert_eq "Termux --update exits 0" "0" "$rc"
+assert_eq "Termux --update without venv exits 0" "0" "$rc"
 assert_contains "Termux --update recommends pkg upgrade" "pkg upgrade" "$out"
+assert_eq "Termux --update does not create venv without consent" "0" "$([[ -d "$t_home_45/.venvs/roboto" ]] && echo 1 || echo 0)"
 assert_eq "Termux --update does not download deno" "0" "$([[ -e "$sb/bin/$TEST_ARCH/deno" ]] && echo 1 || echo 0)"
 
 set +e
-out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$min_path" \
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t_home_45" TERMUX_VERSION="0.118.0" PATH="$min_path" \
     bash "$ROBOTO" "https://example.com/termux2" high "$sb/out" 2>&1)
 rc=$?
 set -e
@@ -1447,8 +1469,10 @@ done
 rm -f "$sb/bin/$TEST_ARCH/yt-dlp" "$sb/bin/$TEST_ARCH/ffmpeg" "$sb/bin/$TEST_ARCH/deno"
 
 # 47a: Standalone --update on Termux succeeds even without ffmpeg/yt-dlp installed
+t_home_47="$sb/home47"
+mkdir -p "$t_home_47"
 set +e
-out=$(MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t_home_47" TERMUX_VERSION="0.118.0" PATH="$e_path" \
     bash "$ROBOTO" --update 2>&1)
 rc=$?
 set -e
@@ -1461,7 +1485,7 @@ cp "$sb_src/bin/$TEST_ARCH/yt-dlp" "$e_path/yt-dlp"
 cp "$sb_src/bin/$TEST_ARCH/ffmpeg" "$e_path/ffmpeg"
 cp "$sb_src/bin/$TEST_ARCH/deno" "$e_path/deno"
 args_log="$sb/args_upd_url.log"
-MR_ROBOTO_HOME="$sb" TERMUX_VERSION="0.118.0" PATH="$e_path" \
+MR_ROBOTO_HOME="$sb" HOME="$t_home_47" TERMUX_VERSION="0.118.0" PATH="$e_path" \
     MOCK_ARGS_LOG="$args_log" bash "$ROBOTO" --update "https://example.com/t_upd_url" high "$sb/out" >/dev/null
 assert_contains "Termux --update with URL still detects JS runtime" "--js-runtimes deno:$e_path/deno" "$(cat "$args_log")"
 
@@ -1482,8 +1506,8 @@ MR_ROBOTO_HOME="$sb" HOME="$t_home_ro" TERMUX_VERSION="0.118.0" PATH="$e_path" \
 assert_contains "Termux unwritable downloads falls back to local downloads" "--output $sb/downloads/" "$(cat "$args_log")"
 chmod 755 "$t_home_ro/storage/movies" "$t_home_ro/storage/downloads"
 
-# 48. Termux TTY stdin for setsid yt-dlp (ISS-024): TTY passed only on Termux + TTY + setsid;
-#     own process group, closed lock FD 9, Ctrl+C, resume and prompt input preserved.
+# 48. Process-management invariants after reverting ISS-024 stdin workaround:
+#     setsid, /dev/null stdin, own process group, closed lock FD 9, Ctrl+C, resume and prompt input.
 sb=$(make_sandbox t_termux_tty)
 p_path="$sb/ppath"
 mkdir -p "$p_path"
@@ -1566,15 +1590,15 @@ t_home="$sb/home"
 mkdir -p "$t_home/storage/movies" "$t_home/storage/downloads"
 probe="$sb/probe.txt"
 
-# 48a: Termux + TTY + setsid (headless) -> yt-dlp gets the TTY, own PGID, lock FD 9 closed
+# 48a: Termux + TTY + setsid (headless) -> yt-dlp keeps /dev/null stdin, own PGID, lock FD 9 closed
 rm -f "$probe"
 rc=$(PTY_OUT="$sb/pty_a.out" MR_ROBOTO_HOME="$sb" HOME="$t_home" TERMUX_VERSION="0.118.0" \
     PATH="$p_path" MOCK_PROBE_LOG="$probe" \
     python3 "$sb/pty_run.py" bash "$ROBOTO" "https://example.com/pty_a" high "$sb/out")
 probe_out=$(cat "$probe" 2>/dev/null || true)
 assert_eq "Termux TTY headless download exits 0" "0" "$rc"
-assert_contains "Termux TTY passes terminal stdin to yt-dlp" "tty0=1" "$probe_out"
-assert_contains "Termux TTY yt-dlp stdin is a pty, not /dev/null" "fd0=/dev/pts/" "$probe_out"
+assert_contains "Termux TTY keeps yt-dlp stdin non-TTY" "tty0=0" "$probe_out"
+assert_contains "Termux TTY yt-dlp stdin is /dev/null" "fd0=/dev/null" "$probe_out"
 assert_contains "Termux TTY yt-dlp keeps own process group" "own_pgid=1" "$probe_out"
 assert_contains "Termux TTY yt-dlp does not inherit lock FD 9" "fd9=closed" "$probe_out"
 
@@ -1621,7 +1645,7 @@ rc=$(PTY_OUT="$sb/pty_e.out" PTY_INPUT='2\nhttps://example.com/pty_e\n\nq\n' \
     python3 "$sb/pty_run.py" bash "$ROBOTO")
 probe_out=$(cat "$probe" 2>/dev/null || true)
 assert_eq "Termux TTY interactive exits 0" "0" "$rc"
-assert_contains "Termux TTY interactive passes TTY to yt-dlp" "tty0=1" "$probe_out"
+assert_contains "Termux TTY interactive keeps yt-dlp stdin on /dev/null" "fd0=/dev/null" "$probe_out"
 assert_contains "Termux TTY interactive reads post-download prompt and reaches Goodbye" "Goodbye." "$(cat "$sb/pty_e.out")"
 
 # 48f: Termux + TTY Ctrl+C (real \x03 keystroke) -> exit 130, yt-dlp group killed, state kept, resume offered
@@ -1643,6 +1667,223 @@ rc=$(PTY_OUT="$sb/pty_g.out" PTY_INPUT='Q\n' \
     python3 "$sb/pty_run.py" bash "$ROBOTO")
 assert_contains "Termux TTY run after Ctrl+C offers resume" "Interrupted download detected" "$(cat "$sb/pty_g.out")"
 assert_eq "Termux TTY Q at resume prompt preserves session.json" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
+# 49. Termux dedicated venv auto-resolution, --update, consent setup, and optional curl_cffi downgrade guard
+sb=$(make_sandbox t_termux_venv)
+v_path="$sb/vpath"
+v_home="$sb/vhome"
+mkdir -p "$v_path" "$v_home"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$v_path/$cmd"
+done
+cp "$sb/bin/$TEST_ARCH/ffmpeg" "$v_path/ffmpeg"
+cp "$sb/bin/$TEST_ARCH/deno" "$v_path/deno"
+rm -f "$sb/bin/$TEST_ARCH/yt-dlp" "$sb/bin/$TEST_ARCH/ffmpeg" "$sb/bin/$TEST_ARCH/deno"
+
+_make_mock_venv() {
+    local vdir="$1" tag="$2" ver="${3:-2026.12.12}"
+    mkdir -p "$vdir/bin"
+    cat > "$vdir/bin/yt-dlp" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then echo "$ver"; exit 0; fi
+printf '%s\n' "$tag" >> "\${MOCK_VENV_TAG_LOG:-/dev/null}"
+echo '[Merger] Merging formats into "/tmp/Venv Clip.mp4"'
+exit 0
+EOF
+    chmod +x "$vdir/bin/yt-dlp"
+    cat > "$vdir/bin/pip" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_PIP_LOG:-/dev/null}"
+# Capture constraints file content when -c is passed
+prev=""
+for a in "$@"; do
+    if [[ "$prev" == "-c" && -f "$a" ]]; then
+        cat "$a" > "${MOCK_CONSTRAINT_COPY:-/dev/null}"
+    fi
+    prev="$a"
+done
+if [[ "${MOCK_PIP_FAIL_IMPERSONATE:-0}" == "1" && "$*" == *"curl_cffi"* ]]; then
+    echo "ERROR: Cannot install curl_cffi without downgrading yt-dlp" >&2
+    exit 1
+fi
+exit 0
+EOF
+    chmod +x "$vdir/bin/pip"
+}
+
+tag_log="$sb/venv_tag.log"
+# 49a: Project-local .venv resolved automatically without manual activation
+_make_mock_venv "$sb/.venv" "local_venv" "2026.12.12"
+MR_ROBOTO_HOME="$sb" HOME="$v_home" TERMUX_VERSION="0.118.0" PATH="$v_path" \
+    MOCK_VENV_TAG_LOG="$tag_log" bash "$ROBOTO" "https://example.com/v1" high "$sb/out" >/dev/null
+assert_eq "Termux auto-resolves project-local .venv" "local_venv" "$(tail -n 1 "$tag_log")"
+
+# 49b: ~/.venvs/roboto takes precedence over project-local .venv
+_make_mock_venv "$v_home/.venvs/roboto" "home_venv" "2026.12.12"
+MR_ROBOTO_HOME="$sb" HOME="$v_home" TERMUX_VERSION="0.118.0" PATH="$v_path" \
+    MOCK_VENV_TAG_LOG="$tag_log" bash "$ROBOTO" "https://example.com/v2" high "$sb/out" >/dev/null
+assert_eq "Termux prefers ~/.venvs/roboto over local .venv" "home_venv" "$(tail -n 1 "$tag_log")"
+
+# 49c: MR_ROBOTO_VENV overrides both ~/.venvs/roboto and .venv
+_make_mock_venv "$sb/custom_venv" "override_venv" "2026.12.06"
+MR_ROBOTO_HOME="$sb" HOME="$v_home" MR_ROBOTO_VENV="$sb/custom_venv" TERMUX_VERSION="0.118.0" PATH="$v_path" \
+    MOCK_VENV_TAG_LOG="$tag_log" bash "$ROBOTO" "https://example.com/v3" high "$sb/out" >/dev/null
+assert_eq "Termux honors MR_ROBOTO_VENV override" "override_venv" "$(tail -n 1 "$tag_log")"
+
+# 49d: --update upgrades yt-dlp[default] inside resolved venv without touching bin/
+pip_log="$sb/pip.log"
+MR_ROBOTO_HOME="$sb" HOME="$v_home" MR_ROBOTO_VENV="$sb/custom_venv" TERMUX_VERSION="0.118.0" PATH="$v_path" \
+    MOCK_PIP_LOG="$pip_log" bash "$ROBOTO" --update >/dev/null
+assert_contains "Termux --update upgrades yt-dlp[default] in venv" "install --upgrade --upgrade-strategy only-if-needed yt-dlp[default]" "$(cat "$pip_log")"
+assert_eq "Termux --update leaves bin/ empty" "0" "$([[ -e "$sb/bin/$TEST_ARCH/yt-dlp" ]] && echo 1 || echo 0)"
+
+# 49e: Optional curl_cffi install pins yt-dlp version via -c constraint to prevent downgrade
+: > "$pip_log"
+constraint_copy="$sb/constraint_seen.txt"
+MR_ROBOTO_HOME="$sb" HOME="$v_home" MR_ROBOTO_VENV="$sb/custom_venv" MR_ROBOTO_INSTALL_IMPERSONATE="yes" \
+    TERMUX_VERSION="0.118.0" PATH="$v_path" MOCK_PIP_LOG="$pip_log" MOCK_CONSTRAINT_COPY="$constraint_copy" \
+    bash "$ROBOTO" --update >/dev/null
+assert_contains "optional curl_cffi install passes -c constraint and only-if-needed" "install --upgrade-strategy only-if-needed -c " "$(cat "$pip_log")"
+assert_contains "optional curl_cffi constraint pins PEP440 yt-dlp version" "yt-dlp==2026.12.6" "$(cat "$constraint_copy")"
+
+# 49f: Incompatible optional curl_cffi fails cleanly without breaking existing yt-dlp
+set +e
+out=$(MR_ROBOTO_HOME="$sb" HOME="$v_home" MR_ROBOTO_VENV="$sb/custom_venv" MR_ROBOTO_INSTALL_IMPERSONATE="yes" \
+    MOCK_PIP_FAIL_IMPERSONATE=1 TERMUX_VERSION="0.118.0" PATH="$v_path" MOCK_PIP_LOG="$pip_log" \
+    bash "$ROBOTO" --update 2>&1)
+rc=$?
+set -e
+assert_eq "incompatible optional curl_cffi returns non-zero" "1" "$rc"
+assert_contains "incompatible optional curl_cffi keeps existing yt-dlp message" "existing yt-dlp kept" "$out"
+assert_eq "existing yt-dlp binary preserved after failed optional install" "2026.12.06" "$("$sb/custom_venv/bin/yt-dlp" --version)"
+
+# 49g: Interactive consent decline when yt-dlp is missing does not create venv
+v_home_empty="$sb/vhome_empty"
+mkdir -p "$v_home_empty"
+rc=$(PTY_OUT="$sb/pty_consent.out" PTY_INPUT='n\n' \
+    MR_ROBOTO_HOME="$sb" HOME="$v_home_empty" MR_ROBOTO_VENV="$v_home_empty/new_venv" \
+    TERMUX_VERSION="0.118.0" PATH="$v_path" \
+    python3 "$TMP_ROOT/t_termux_tty/pty_run.py" bash "$ROBOTO")
+assert_eq "Termux interactive consent decline exits 1" "1" "$rc"
+assert_eq "Termux interactive consent decline does not create venv" "0" "$([[ -d "$v_home_empty/new_venv" ]] && echo 1 || echo 0)"
+
+# 50. switch_to_location releases lock and closes inherited FD 9 so nested runs work (ISS-025)
+sb=$(make_sandbox t_switch_lock)
+nested_log="$sb/nested.log"
+cat > "$sb/check_lock_shell" <<'EOF'
+#!/usr/bin/env bash
+if [[ -e "/proc/$$/fd/9" ]]; then
+    echo "fd9=open" >> "$MOCK_NESTED_LOG"
+else
+    echo "fd9=closed" >> "$MOCK_NESTED_LOG"
+fi
+if MR_ROBOTO_HOME="$MOCK_NESTED_HOME" MOCK_SCENARIO="single_ok" \
+    bash "$MOCK_ROBOTO_BIN" "https://example.com/nested_from_shell" high "$MOCK_NESTED_HOME/out" >/dev/null 2>&1; then
+    echo "nested_rc=0" >> "$MOCK_NESTED_LOG"
+else
+    echo "nested_rc=1" >> "$MOCK_NESTED_LOG"
+fi
+EOF
+chmod +x "$sb/check_lock_shell"
+
+out=$(printf '2\nhttps://example.com/parent_for_l\n%s\nL\nQ\n' "$sb/out" \
+    | MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" \
+      SHELL="$sb/check_lock_shell" MOCK_NESTED_LOG="$nested_log" \
+      MOCK_NESTED_HOME="$sb" MOCK_ROBOTO_BIN="$ROBOTO" \
+      bash "$ROBOTO" 2>&1)
+assert_eq "switch_to_location nested shell flow exits 0" "0" "$?"
+assert_contains "switch_to_location closes FD 9 in spawned shell" "fd9=closed" "$(cat "$nested_log")"
+assert_contains "switch_to_location allows nested Mr. Roboto run while shell is open" "nested_rc=0" "$(cat "$nested_log")"
+assert_contains "switch_to_location returns cleanly to Mr. Roboto" "Returned to Mr. Roboto." "$out"
+
+# 51. Already-downloaded distinction and generic media URL filename collision prevention
+sb=$(make_sandbox t_already_and_names)
+args_log="$sb/args_names.log"
+
+# 51a: Single already-downloaded file is distinguished from new Download complete!
+out=$(MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="already_downloaded" \
+    bash "$ROBOTO" "https://example.com/dup1" high "$sb/out" 2>&1)
+assert_eq "already-downloaded single file exits 0" "0" "$?"
+assert_contains "already-downloaded prints Already downloaded" "Already downloaded" "$out"
+assert_eq "already-downloaded does not print Download complete!" "0" "$(grep -c 'Download complete!' <<< "$out" || true)"
+assert_contains "already-downloaded saves already-downloaded status in history" '"status": "already-downloaded"' "$(cat "$sb/state/download_history.json")"
+
+# 51b: Playlist with only archive skips reports Already downloaded
+out=$(MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="playlist_all_archived" \
+    bash "$ROBOTO" "https://www.youtube.com/playlist?list=PLALREADY" high "$sb/out" 2>&1)
+assert_eq "all-archived playlist exits 0" "0" "$?"
+assert_contains "all-archived playlist prints Already downloaded" "Already downloaded" "$out"
+assert_eq "all-archived playlist does not print Download complete!" "0" "$(grep -c 'Download complete!' <<< "$out" || true)"
+
+# 51c: Reddit direct media URLs get stable Reddit media ID to avoid HLSPlaylist/DASH collisions
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://v.redd.it/abc123xyz/HLSPlaylist.m3u8" high "$sb/out" >/dev/null
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://v.redd.it/def456uvw/HLSPlaylist.m3u8" high "$sb/out" >/dev/null
+r1=$(sed -n '1p' "$args_log")
+r2=$(sed -n '2p' "$args_log")
+assert_contains "v.redd.it URL 1 includes stable media ID [abc123xyz]" "--output $sb/out/%(title)s [abc123xyz].%(ext)s" "$r1"
+assert_contains "v.redd.it URL 2 includes stable media ID [def456uvw]" "--output $sb/out/%(title)s [def456uvw].%(ext)s" "$r2"
+
+# 51d: Generic CDN direct media URLs get deterministic hash IDs that differ across paths
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://cdn.example.com/clip1/video.mp4" high "$sb/out" >/dev/null
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://cdn.example.com/clip2/video.mp4" high "$sb/out" >/dev/null
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://cdn.example.com/clip1/video.mp4" high "$sb/out" >/dev/null
+c1=$(sed -n '1p' "$args_log" | grep -oE '\[[0-9a-f]{8}\]' || true)
+c2=$(sed -n '2p' "$args_log" | grep -oE '\[[0-9a-f]{8}\]' || true)
+c3=$(sed -n '3p' "$args_log" | grep -oE '\[[0-9a-f]{8}\]' || true)
+assert_eq "generic direct URL gets stable 8-hex ID across repeats" "$c1" "$c3"
+assert_eq "distinct generic direct URLs get distinct IDs" "1" "$([[ -n "$c1" && -n "$c2" && "$c1" != "$c2" ]] && echo 1 || echo 0)"
+
+# 51e: Standard YouTube URL keeps clean %(title)s.%(ext)s template (desktop output preserved)
+: > "$args_log"
+MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="single_ok" MOCK_ARGS_LOG="$args_log" \
+    bash "$ROBOTO" "https://youtube.com/watch?v=normal123" high "$sb/out" >/dev/null
+assert_contains "YouTube URL preserves clean %(title)s.%(ext)s output template" "--output $sb/out/%(title)s.%(ext)s" "$(cat "$args_log")"
+
+# 52. Generic HTTP 403 separated from auth_failure; Termux drops desktop browser hint
+sb=$(make_sandbox t_403_and_termux_auth)
+args_log="$sb/args_403.log"
+
+# 52a: Generic HTTP 403 retries 3 times, never triggers cookie auth or sign-in message
+set +e
+out=$(MR_ROBOTO_HOME="$sb" MOCK_SCENARIO="http_403_generic" MOCK_ARGS_LOG="$args_log" \
+    MR_ROBOTO_COOKIES="yes" MR_ROBOTO_COOKIE_BROWSER="firefox" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://example.com/403clip" high "$sb/out" 2>&1)
+rc=$?
+set -e
+assert_eq "generic HTTP 403 exits 1 after retries" "1" "$rc"
+assert_eq "generic HTTP 403 retries all 3 attempts" "3" "$(wc -l < "$args_log")"
+assert_eq "generic HTTP 403 never passes --cookies-from-browser" "0" "$(grep -c -- '--cookies-from-browser' "$args_log" || true)"
+assert_contains "generic HTTP 403 reports HTTP 403 Forbidden" "HTTP 403 Forbidden" "$out"
+assert_eq "generic HTTP 403 preserves session.json for resume" "1" "$([[ -f "$sb/state/session.json" ]] && echo 1 || echo 0)"
+
+# 52b: Termux explicit auth failure does not recommend installing Firefox/Brave/Chrome
+t52_path="$sb/t52path"
+t52_home="$sb/t52home"
+mkdir -p "$t52_path" "$t52_home"
+for cmd in bash python3 mkdir rm find uname date dirname basename cat mv cp chmod awk sed tr head tail mktemp flock wc grep env mkfifo sleep tee setsid; do
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [[ -n "$p" ]] && ln -sf "$p" "$t52_path/$cmd"
+done
+cp "$sb/bin/$TEST_ARCH/yt-dlp" "$t52_path/yt-dlp"
+cp "$sb/bin/$TEST_ARCH/ffmpeg" "$t52_path/ffmpeg"
+cp "$sb/bin/$TEST_ARCH/deno" "$t52_path/deno"
+set +e
+out=$(MR_ROBOTO_HOME="$sb" HOME="$t52_home" TERMUX_VERSION="0.118.0" PATH="$t52_path" \
+    MOCK_SCENARIO="bot_auth_error" MR_ROBOTO_RETRY_DELAY=0 \
+    bash "$ROBOTO" "https://youtube.com/watch?v=bot1" high "$sb/out" 2>&1)
+rc=$?
+set -e
+assert_eq "Termux explicit auth failure exits 1" "1" "$rc"
+assert_contains "Termux auth failure states desktop cookies unavailable" "Desktop browser cookie extraction is not available on Android/Termux" "$out"
+assert_eq "Termux auth failure does not recommend Firefox/Brave/Chrome" "0" "$(grep -c 'Install Firefox or Brave/Chrome' <<< "$out" || true)"
 
 echo ""
 printf 'Test results: %d passed, %d failed\n' "$PASS" "$FAIL"

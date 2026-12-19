@@ -6,18 +6,19 @@ Mr. Roboto is a portable media downloader built around [yt-dlp](https://github.c
 
 - Windows: stable (`roboto.bat` / `roboto.ps1`)
 - Linux: beta (`roboto.sh`)
+- Android (Termux): beta (`roboto.sh`)
 
 For troubleshooting, profiles, and bug reports, see [HELP.md](HELP.md).
 
 ## Features
 
-- Downloads `yt-dlp` and FFmpeg automatically on first run if missing (plus Deno on Linux when no JS runtime is installed).
-- Interactive terminal menu and direct CLI mode (`--help`, `--version`, `--update`, `--open` on Linux).
-- Post-download and menu option on Linux to open saved downloads in your file manager or switch directly to the download location in a terminal shell.
+- Downloads `yt-dlp` and FFmpeg automatically on desktop Linux/Windows if missing (plus Deno on desktop Linux when no JS runtime is installed); on Android/Termux uses native `pkg` packages (`python`, `ffmpeg`, `nodejs`) and a dedicated Python virtual environment for `yt-dlp` + `yt-dlp-ejs`.
+- Interactive terminal menu and direct CLI mode (`--help`, `--version`, `--update`, `--open` on Linux/Termux).
+- Post-download and menu option on Linux/Termux to open saved downloads in your file manager or switch directly to the download location in a terminal shell.
 - Video (`ultra`, `high`, `mobile`) and audio (`audio-flac`, `audio-opus`, `audio-mp3`) profiles.
-- Resume support for interrupted downloads, plus per-playlist archives on Linux.
-- Browser cookie fallback when a site requires sign-in (Edge on Windows; Firefox/Chrome/Chromium/Brave/Vivaldi/Opera on Linux).
-- Lockfile on Linux so two runs do not write to the same downloads or state at once.
+- Resume support for interrupted downloads, plus per-playlist archives on Linux/Termux.
+- Browser cookie fallback when a site requires sign-in on desktop (Edge on Windows; Firefox/Chrome/Chromium/Brave/Vivaldi/Opera on Linux; unavailable on Android/Termux).
+- Lockfile on Linux/Termux so two runs do not write to the same downloads or state at once.
 
 ## Directory structure
 
@@ -63,3 +64,41 @@ Direct (headless) mode:
 ```
 
 Headless mode defaults to `high` and your XDG `Videos` (or `Music` for audio profiles) folder if omitted. Pass `--open` (`-o`) to open the save location in your file manager after completion. See [HELP.md](HELP.md#linux-environment-variables) for optional flags (`MR_ROBOTO_PLAYLIST`, `MR_ROBOTO_COOKIES`, `MR_ROBOTO_COOKIE_BROWSER`, `MR_ROBOTO_FILE_MANAGER`).
+
+### Android / Termux (beta)
+
+`roboto.sh` detects Termux automatically, skips incompatible desktop Linux binaries, and never overwrites Termux system packages.
+
+1. Install native Termux packages and grant Android shared storage access:
+
+```bash
+pkg update && pkg upgrade -y
+pkg install -y python ffmpeg nodejs
+termux-setup-storage
+```
+
+2. Run Mr. Roboto:
+
+```bash
+chmod +x roboto.sh
+./roboto.sh
+```
+
+On first interactive run (if `yt-dlp` is not yet installed), Mr. Roboto asks for confirmation to create a dedicated Python virtual environment (`~/.venvs/roboto` by default) and install `yt-dlp[default]` (which includes `yt-dlp-ejs`). You can also set it up manually:
+
+```bash
+python3 -m venv ~/.venvs/roboto
+~/.venvs/roboto/bin/pip install -U "yt-dlp[default]"
+```
+
+**Automatic resolution:** `roboto.sh` automatically resolves `yt-dlp` from `MR_ROBOTO_VENV`, `~/.venvs/roboto`, or project-local `.venv` (no manual `source .../activate` needed), and resolves `python3`, `ffmpeg`, and `node` from Termux's `PATH`.
+
+**Updating on Termux:**
+- `./roboto.sh --update` (or menu `[9]`) upgrades `yt-dlp[default]` inside the dedicated Python venv.
+- `pkg upgrade` updates native Termux packages (`python`, `ffmpeg`, `nodejs`).
+
+**Android storage & platform differences:**
+- Video profiles default to writable `~/storage/movies` (or `~/storage/shared/Videos`); audio profiles default to `~/storage/music` (or `~/storage/shared/Music`). If missing, interactive mode asks whether to create the folder or default to `~/storage/downloads` (headless defaults to `~/storage/downloads`; unwritable/unconfigured storage falls back to `downloads/`).
+- Desktop browser cookie extraction is not available on Android/Termux.
+- `--open` relies on a TUI file manager (e.g. `yazi`, `ranger`, `lf`, `mc`) or `MR_ROBOTO_FILE_MANAGER`.
+- See [HELP.md](HELP.md#android--termux) for optional `curl_cffi` impersonation setup, Reddit direct media support vs. post extraction limits, and intermittent upstream authentication errors.
